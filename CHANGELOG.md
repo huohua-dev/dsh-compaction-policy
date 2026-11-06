@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.3 — 2026-11-06
+
+Port to the DSH 0.2.2-rc.1 host generation. Plugin 0.2.2 went inert on it, as designed: the plugin stayed loaded and stock compaction ran, because Cordis 4.1.0 was outside its runtime gate and `Basic.compactIfNeeded` no longer matched its fingerprint. This release re-reads the new upstream seam and moves the policy onto it.
+
+What changed upstream (`dsh-compaction-basic` 0.2.1-rc.5 → 0.2.2-rc.1; key changes):
+
+- `compactIfNeeded` no longer contains the pressure logic. It dispatches `pressure` to the new `compactPressure(agent, header, signal, requireBelowThreshold)` and still runs `context-overflow` itself.
+- A new prepended `agent/request` listener checks the history **before a request switches provider/model**. It calls `compactPressure` directly with the proposed header and `requireBelowThreshold = true`, and refuses the switch (`MODEL_SWITCH_COMPACTION_FAILED`) when compaction cannot get under the target route's threshold.
+- `reservedCompletionTokens` reads the priced header instead of the session's latest one.
+- The no-safe-range branch now throws a specific error during a required switch check or after a prior attempt; an ordinary check with no attempt still returns `null`.
+
+The threshold formula (`0.8` / `65536` headroom / reserved output), range selection, retention and the four transaction methods are byte-identical, and so is `@deepseek-ai/dsh-compaction`. The policy's purpose is therefore unchanged: upstream did not adopt a 90% trigger. The token meter changed internally (its `measure(session, header)` contract did not) and Cordis went 4.0.5 → 4.1.0.
+
+Changes:
+
+- **New seam.** The adapter now patches `compactPressure` and nothing else; `compactIfNeeded` is no longer wrapped. Confirmed-overflow recovery and manual `/compact` therefore never pass through plugin code at all. Consequences: the old wrapper's extra pre-abort check for overflow and its guard reset after an overflow success are gone. The host's overflow listener already skips aborted signals, and a successful overflow compaction rebuilds the surface, which the retry guard's material-change test already treats as a new candidate.
+- **Model switches follow the policy.** The target route's policy threshold decides whether a switch compacts; when it must, the same selection and the native attempt budget (`compactionRetries + 1`) apply, judged against the policy threshold, and failure refuses the switch with the host's error. Switches ignore (and never start) the background retry cooldown, wait for an in-flight background check instead of being dropped, and fall back to the untouched native check when the route cannot be priced or compaction is needed but another transaction is open. Below threshold an open transaction does not block the switch. In policy mode, dry-run skips these native fallbacks as well, so it cannot compact or refuse a switch through them. `dryRun`, `mode: stock` routes and `status` (`via: "model-switch"`) cover them too. Without this, a switch would have compacted at the stock threshold regardless of the policy.
+- **Seven fingerprints** (was five): the new `compactPressure`, plus `compactIfNeeded` (what reaches the seam) and `_registerAutomaticCompaction` (which listener calls what, including the model-switch hook) as verified-but-unbridged wiring. The adapter registry moved to ABI v2 (`…global-adapter.v2`) so a stale copy from 0.2.2 can never share a manager with this seam. `mode: stock` routes now run the untouched native `compactPressure` through the bridge (the 0.2.2 adapter would have thrown `this.compactPressure is not a function` there on this host).
+- **Admission.** DSH `^0.2.2-rc.1` (was `^0.2.1-rc.1`; earlier generations keep v0.2.2), Cordis `~4.0.4 || ~4.1.0`, schemastery `~3.18.4 || ~3.19.0`. The two Cordis seams this plugin touches (`cordis.original`, `ctx.root`) read identically in 4.0.5 and 4.1.0 and the real-host suite passes on 4.1.0, although much of Cordis' internals was rewritten; a 4.2 host still needs review.
+- **Tests.** 77 dependency-free tests (was 63) and 48 real-host tests (was 34), including route-aware switch scenarios against the real Basic listener and a drift test that plants a foreign function over each of the seven verified methods in turn. The new host and unit tests were mutation-checked: disabling the switch bypass, the bridge entry, the guard exemption, the refusal, the native fallback, the attempt budget, the in-flight rule or dry-run each fails at least one test.
+- No change to `config.policy` fields, defaults (`thresholdRatio 0.9`, `outputReserveCap 0`, `headroomTokens 0`, `pruneToolResults false`) or the status/reset commands.
+- Verified on DSH 0.2.2-rc.1 (Cordis 4.1.0, Node 24.21.0, installed ASAR in Electron Node mode): `npm run compat:host` passes all 17 checks.
+
 ## 0.2.2 — 2026-10-17
 
 Fix the recurring "incompatible after every DSH upgrade" failure for good. DSH 0.2.1-rc.2 changed no compaction code—its published `dsh-compaction*` tarballs differ from rc.1 only in `package.json` version strings, and all five Basic method fingerprints still match—yet the host rejected the plugin before importing it. Three stacked exact-version gates were the whole problem; all three are gone.

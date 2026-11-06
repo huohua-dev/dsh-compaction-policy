@@ -4,7 +4,9 @@
 
 **An experimental global compaction policy for DeepSeek Harness.** Keep the official Basic summarizer, checkpoint records, tool pairing, token meter, UI event protocol, native `/compact`, and overflow recovery. Change proactive budgeting, range selection, and no-progress retries—without selecting a special preset.
 
-**Experimental v0.2.2.** The bundle load-admits the DSH **`^0.2.1-rc.1`** host line (0.2.x, including later release candidates) and Cordis **`4.0.x`**; the policy then *activates* only when five Basic method fingerprints match the verified implementation. A host bump that changes only version labels needs no plugin update, and an unrecognized host build leaves the plugin loaded but inert on stock Basic instead of failing startup. Actual-host tests with synthetic sessions and scripted model responses have passed. **This is not proof of live GUI behavior or summary quality on a native Windows/real-model session.** No lossless-summary or larger-context-window claim is made.
+**Experimental v0.2.3.** Ported to the DSH **0.2.2-rc.1** host generation. The bundle load-admits the DSH **`^0.2.2-rc.1`** host line (0.2.x from that build on, including later release candidates) and Cordis **`4.0.x` / `4.1.x`**; the policy then *activates* only when seven Basic method fingerprints match the verified implementation. A host bump that changes only version labels needs no plugin update, and an unrecognized host build leaves the plugin loaded but inert on stock Basic instead of failing startup. Actual-host tests with synthetic sessions and scripted model responses have passed. **This is not proof of live GUI behavior or summary quality on a native Windows/real-model session.** No lossless-summary or larger-context-window claim is made.
+
+> **Running DSH 0.2.1-rc.1 – 0.2.1-rc.5?** Stay on [v0.2.2](<CHANGELOG.md>). The 0.2.2 generation moved pressure logic into `compactPressure` and added a model-switch check. Alpha.2/alpha.3 already contain that implementation, but ship unverified Cordis prereleases; this port deliberately starts at the tested 0.2.2-rc.1 host.
 
 ## What installation changes
 
@@ -16,7 +18,7 @@ The default bundle installs exactly **one root plugin**:
   config: {}
 ```
 
-- **Global policy:** covers eligible existing and future official Basic instances in the **same Cordis runtime**, including ordinary presets. It uses Basic's native pressure mechanism, adds no compaction engine or automatic compaction listener, and does not switch presets.
+- **Global policy:** covers eligible existing and future official Basic instances in the **same Cordis runtime**, including ordinary presets. It uses Basic's native pressure mechanism, adds no compaction engine or automatic compaction listener, and does not switch presets. Exactly one host method is patched, Basic's `compactPressure`, which both automatic checks pass through: the between-step pressure check and (DSH 0.2.2+) the check before switching to another model. Manual `/compact` and confirmed-overflow recovery never reach it and stay entirely native.
 - **No special preset:** the package registers no preset and does not filter the preset registry. Continue using your normal presets.
 - Your **current default provider and preset stay unchanged**. Main-request output limits, reasoning effort, provider/model selection, and token accounting are not rewritten.
 
@@ -37,7 +39,7 @@ retentionTarget = floor((W − reservedOutput) × retainRatio)
 
 Defaults are **`thresholdRatio: 0.9`, `outputReserveCap: 0`, `headroomTokens: 0`**, so the proactive threshold is exactly **`floor(W × 0.9)`**. The remaining 10% is the margin; it is **not deducted a second time**. For a 262,144-token window with a 131,072-token output cap, the threshold changes from 65,536 to **235,929 tokens**. This is arithmetic, not a performance benchmark.
 
-**`pruneToolResults: false` applies only to the new proactive-pressure path.** That path does not pre-prune tool results; old content is summarized through Basic. It does not disable the native pruner service or change stock-mode, manual, or confirmed-overflow behavior.
+**`pruneToolResults: false` applies only to the new proactive path** (the background check and the model-switch check). That path does not pre-prune tool results; old content is summarized through Basic. It does not disable the native pruner service or change stock-mode, manual, or confirmed-overflow behavior.
 
 > **An output cap is not guaranteed available space.** A 90%-full prompt and a full 128K completion cannot coexist in a 256K window. The adapter/server must enforce remaining capacity; providers that validate `input + max_tokens` may reject earlier. Native overflow recovery still applies. This plugin is not an HTTP output-budget clamp.
 
@@ -50,12 +52,22 @@ Defaults are **`thresholdRatio: 0.9`, `outputReserveCap: 0`, `headroomTokens: 0`
 - Back off failures for **60s, 120s, 240s… up to 10 minutes**. Expiry allows one probe on the next pressure check, not a background model call. Material candidate changes may permit earlier retry; unrelated tail appends do not.
 - Preserve native manual and confirmed-overflow paths, retry limits, transaction completion, and durable-progress checks. They bypass the proactive guard.
 
+### Model switches (DSH 0.2.2+)
+
+Since DSH 0.2.2-rc.1, Basic also checks the history before a request moves to a different provider/model, pricing the **proposed** envelope against the **target** route's window and refusing the switch if compaction cannot bring it under the threshold. Left alone, that check would compact at the stock threshold (41% of a 1,000,000-token window for a route that declares a 524,288-token output cap) no matter what this plugin does for ordinary steps. Under the policy:
+
+- The target route's **policy threshold** decides whether anything runs: switching between 1M-class models at 60% of the window compacts nothing; switching to a 100K-window route at 95K tokens compacts first.
+- When compaction is needed, it uses the same selection and the **same attempt budget as native Basic** (`compactionRetries + 1`), judged against the policy threshold. If it cannot end below the threshold, the switch is **refused with the host's own error** (`MODEL_SWITCH_COMPACTION_FAILED`), exactly like stock.
+- A switch is a deliberate action: it is never held back by the background retry cooldown and its failures never start one. If another background check is running for the session, the switch waits for it and then evaluates itself.
+- Outside dry-run, if the policy cannot price the route (unknown capacity, invalid budget), or the history needs compaction but another transaction is open, the **native check runs unchanged**, including its refusal of routes with unknown capacity. Below the policy threshold, an open transaction does not block the switch. In policy mode, `dryRun` observes switches without mutation, including these fallback cases; a `mode: stock` route always keeps the native check.
+- `/compaction-policy-global status` reports `via: "model-switch"` for these decisions.
+
 ## Install
 
-Distribution is via GitHub, not npm. Install the **v0.2.2 release tag**:
+Distribution is via GitHub, not npm. **This checkout is prepared as v0.2.3; the tag is not published yet.** After publication, install using:
 
 ```text
-github:huohua-dev/dsh-compaction-policy#v0.2.2
+github:huohua-dev/dsh-compaction-policy#v0.2.3
 ```
 
 ### Desktop-managed profile
@@ -69,7 +81,7 @@ After loading, use your existing normal preset. No special preset selection is r
 For a web profile **not managed by Electron/Desktop**:
 
 ```sh
-dsh plugin --profile web add github:huohua-dev/dsh-compaction-policy#v0.2.2
+dsh plugin --profile web add github:huohua-dev/dsh-compaction-policy#v0.2.3
 ```
 
 Reload/restart that existing host. This CLI example is not an alternative installation path for Desktop.
@@ -99,7 +111,7 @@ Provider/model matching is exact and case-sensitive. Without this opt-in route e
 
 | Policy field | Default | Meaning |
 |---|---:|---|
-| `mode` | `policy` | `policy` uses the new proactive strategy; `stock` delegates to Basic. |
+| `mode` | `policy` | `policy` uses the new proactive strategy; `stock` delegates to Basic, including its model-switch check. |
 | `thresholdRatio` | `0.9` | Proactive window fraction, subject to the remaining-capacity branch. |
 | `outputReserveCap` | `0` | Proactive output reservation cap, **not** the API output cap. |
 | `headroomTokens` | `0` | Extra proactive deduction; the default 10% margin is already in the ratio. |
@@ -111,7 +123,7 @@ Provider/model matching is exact and case-sensitive. Without this opt-in route e
 | `retryCooldownMs` | `60000` | Initial failed-summary cooldown. |
 | `maxRetryCooldownMs` | `600000` | Maximum exponential cooldown; at least the initial value. |
 | `modelPolicies` | `[]` | Exact `{ provider, model, ...policyFields }` overrides. |
-| `dryRun` | `false` | Observe the new proactive path without pruning/summarizing; stock, manual and overflow paths still operate. |
+| `dryRun` | `false` | Observe the new proactive path (background and model-switch checks) without pruning/summarizing; stock, manual and overflow paths still operate. |
 
 Policy fields except `modelPolicies` and `dryRun` can be overridden per route. Unknown keys and invalid values are rejected. Invalid pressure budgets produce diagnostics, not an invented larger window.
 
@@ -128,11 +140,17 @@ Where upstream defaults are used, the **65,536-token summary cap stays intact**.
 /compact
 ```
 
-`status` reports coverage and proactive diagnostics without transcript content. `reset` clears the current session's proactive retry guard; it does not compact, rewrite history, or change the model. Native `/compact` remains the manual compaction command. A reduction that remains over threshold is reported as `compacted-still-above-threshold`, not as “back under budget”. Failure state is in memory per live session, not persisted across restarts.
+`status` reports coverage and proactive diagnostics without transcript content; `via` tells a background check (`pressure`) from a model-switch check (`model-switch`). `reset` clears the current session's proactive retry guard; it does not compact, rewrite history, or change the model. Native `/compact` remains the manual compaction command. A reduction that remains over threshold is reported as `compacted-still-above-threshold`, not as “back under budget”. Failure state is in memory per live session, not persisted across restarts.
 
 After a host upgrade, `status` is also the compatibility answer: `enabled: true` means the verified fingerprints still match. If a future host really changes a verified method, the plugin stays loaded, logs a warning, and reports `enabled: false` with reason `unsupported-host` while stock Basic keeps working untouched; update the plugin when a reviewed build is available. Maintainers can run `npm run compat:host` against the new host for the full fingerprint report (see CONTRIBUTING).
 
 On disposal, the global policy becomes **inactive first**, then drains in-flight work before safe restoration. Foreign wrappers are not overwritten: if another plugin has wrapped a patched method, this plugin's wrapper stays **inert until safe restoration or restart**. Disabling does not forcibly rebind running agents.
+
+## Upgrade from 0.2.2
+
+0.2.3 needs DSH **0.2.2-rc.1 or later**; an older host rejects the bundle at admission (`engines.dsh`), so keep v0.2.2 there. There are no configuration changes: the `config.policy` fields, the status command and the install steps are the same. What changes is where the policy attaches (`compactPressure` instead of `compactIfNeeded`, which is no longer patched) and that model switches are now covered. After updating through the Desktop plugin manager UI, **fully quit and restart Desktop**, then run `/compaction-policy-global status`: `enabled: true` confirms the verified fingerprints matched.
+
+If `dsh-compaction-policy` is no longer enabled in your profile after a host update, re-enable it after updating; an orphaned `compaction-policy-global` entry in your own patch file only logs `entry not found` until then.
 
 ## Upgrade from older test builds
 
@@ -160,7 +178,7 @@ Uninstalling does not delete or rewrite session logs, migrate test-preset identi
 
 Summary quality and provider capacity remain model/upstream concerns. Meter values are host estimates; the plugin does not falsify token counts, lower main-request reasoning, add a compression service, wrap global `fetch`, patch ASAR, or ship another DSH kernel. Host plugins run with host privileges; model tool approvals do **not** sandbox them.
 
-Compatibility has two separate layers. The declared DSH range only decides whether the bundle may load, so release-candidate and patch bumps inside the 0.2.x host line no longer need a plugin re-pin. The five-method fingerprints decide whether the policy may activate: they are a deliberate safety gate, not a promise that changed upstream internals are supported. If a fingerprint ever differs, the policy fails safe to stock behavior and the new seam must be re-read and re-tested before the fingerprint is refreshed—never merely widened or re-recorded blind. Actual-host synthetic tests do not establish live UI or native Windows summary quality.
+Compatibility has two separate layers. The declared DSH range only decides whether the bundle may load, so release-candidate and patch bumps inside the 0.2.x host line no longer need a plugin re-pin. The seven-method fingerprints (the patched `compactPressure`, the dispatcher `compactIfNeeded`, the listener wiring `_registerAutomaticCompaction`, and four transaction-related methods, including the native manual entry checked for compatibility but not intercepted globally) decide whether the policy may activate: they are a deliberate safety gate, not a promise that changed upstream internals are supported. If a fingerprint ever differs, the policy fails safe to stock behavior and the new seam must be re-read and re-tested before the fingerprint is refreshed—never merely widened or re-recorded blind. Actual-host synthetic tests do not establish live UI or native Windows summary quality.
 
 ```sh
 npm test

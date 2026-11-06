@@ -13,12 +13,12 @@ import { selectRange } from '../src/selection.js';
 
 function context(config = {}) {
   const ctx = new Context();
-  const state = { requests: [], flushes: 0, output: '## Current work\nSynthetic checkpoint. Continue the task.', finish: { kind: 'stop' }, logs: [], projections: [] };
+  const state = { requests: [], flushes: 0, output: '## Current work\nSynthetic checkpoint. Continue the task.', finish: { kind: 'stop' }, logs: [], projections: [], models: {} };
   ctx.provide('logger', { info: (s) => state.logs.push(s), warn: (s) => state.logs.push(s) });
   ctx.provide('sessionProjections', { register(def) { state.projections.push(def); return () => {}; } });
   ctx.provide('sessions', { async flush() { state.flushes++; } });
   ctx.provide('llm', {
-    async resolveModelInfo() { return { context: { contextWindow: 262144 }, defaultMaxTokens: 131072 }; },
+    async resolveModelInfo(provider, model) { return state.models[`${provider}/${model}`] ?? { context: { contextWindow: 262144 }, defaultMaxTokens: 131072 }; },
     imageRequestPricing() { return undefined; },
     async *stream(options) {
       state.requests.push(options);
@@ -28,6 +28,9 @@ function context(config = {}) {
     },
   });
   const meter = new TokenMeter(ctx);
+  // 0.2.2-rc.1 registers the meter's projections in its async Service.init; earlier hosts did it in the
+  // constructor. Either way the policy must add none of its own, so count from here.
+  state.projectionsBeforeEngine = state.projections.length;
   const validation = Engine.Config['~standard'].validate(config);
   assert(!validation.issues, JSON.stringify(validation.issues));
   new Engine(ctx, validation.value);
@@ -44,13 +47,13 @@ function context(config = {}) {
 }
 const events = (session, type) => session.snapshotEvents().filter((e) => e.type === type);
 
-test('host schema, realm proxy and inherited stock services load on rc.2', () => {
+test('host schema, realm proxy and inherited stock services load on 0.2.2-rc.1', () => {
   const f = context();
   assert(f.engine instanceof BasicCompactionEngine);
   assert.equal(f.engine.policyConfig.defaults.thresholdRatio, .85);
   assert.equal(f.engine.config.maxTokens, 65536);
   assert.equal(f.engine.config.headroomTokens, 65536); // New pressure headroom did not leak into Basic.
-  assert.equal(f.state.projections.length, 3);
+  assert.equal(f.state.projections.length, f.state.projectionsBeforeEngine); // No projection of our own.
   assert.throws(() => new Engine(new Context(), { unknownSetting: true }), /unknown key/);
 });
 
@@ -237,4 +240,26 @@ test('real cancelled overflow never retries or advances the surface', async () =
   const outcome = await f.ctx.waterfall('agent/request-error', { agent: f.agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal: controller.signal }, () => ({ kind: 'original-error' }));
   assert.deepEqual(outcome, { kind: 'original-error' }); assert.equal(f.state.requests.length, 0);
   assert.equal(f.session.surface.replaceGeneration, 0);
+});
+
+test('real model-switch hook of the policy backend prices the TARGET route with the policy threshold', async () => {
+  const switchTo = (f, model) => f.ctx.waterfall('agent/request', { agent: f.agent, signal: f.signal },
+    () => ({ provider: 'test-local', model, reasoningEffort: 'max' }));
+  // ~240K tokens. Window 400K: native threshold 203,392 would compact, the policy's 340,000 does not.
+  const roomy = context(); roomy.state.models['test-local/roomy'] = { context: { contextWindow: 400000 }, defaultMaxTokens: 131072 };
+  assert.equal((await switchTo(roomy, 'roomy')).model, 'roomy');
+  assert.equal(roomy.state.requests.length, 0);
+  assert.equal(roomy.engine.status(roomy.session).via, 'model-switch');
+  assert.equal(roomy.engine.status(roomy.session).reason, 'below-threshold');
+  // Window 200K: the history no longer fits under 167,000, so the switch compacts natively, then proceeds.
+  const tight = context(); tight.state.models['test-local/tight'] = { context: { contextWindow: 200000 }, defaultMaxTokens: 131072 };
+  assert.equal((await switchTo(tight, 'tight')).model, 'tight');
+  assert.equal(tight.state.requests.length, 1);
+  assert.equal(events(tight.session, 'compaction/summary').length, 1);
+  assert.equal(tight.engine.status(tight.session).reason, 'compacted');
+  // A failing summary refuses the switch with the host's error, leaving the surface unchanged.
+  const refused = context(); refused.state.models['test-local/tight'] = { context: { contextWindow: 200000 }, defaultMaxTokens: 131072 };
+  refused.state.output = 'b'.repeat(1000000);
+  await assert.rejects(switchTo(refused, 'tight'), (error) => error.code === 'MODEL_SWITCH_COMPACTION_FAILED' && /not smaller/.test(error.message));
+  assert.equal(events(refused.session, 'compaction/summary').length, 0);
 });

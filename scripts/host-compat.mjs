@@ -4,7 +4,7 @@
 // bump changed only version labels and no plugin change is needed; if a
 // fingerprint differs, the adapter seam really moved and must be re-read
 // before the hashes are refreshed. Nothing here mutates the host.
-import { VERIFIED_BASIC_METHOD_HASHES, methodHash } from '../src/global-adapter.js';
+import { PATCHED_METHOD, VERIFIED_BASIC_METHOD_HASHES, methodHash } from '../src/global-adapter.js';
 import { CORDIS_RANGE, DSH_RANGE, isSupportedCordisVersion, isSupportedDshVersion } from '../src/host-version.js';
 
 const failures = [];
@@ -46,8 +46,8 @@ report(typeof compactionModule?.toolPairingBalancedAfter === 'function', 'toolPa
 report(typeof cordisModule?.Service === 'function', 'Cordis Service export');
 
 if (typeof Basic === 'function') {
-  const descriptor = Object.getOwnPropertyDescriptor(Basic.prototype, 'compactIfNeeded');
-  report(Boolean(descriptor?.writable && descriptor?.configurable), 'compactIfNeeded descriptor writable + configurable');
+  const descriptor = Object.getOwnPropertyDescriptor(Basic.prototype, PATCHED_METHOD);
+  report(Boolean(descriptor?.writable && descriptor?.configurable), `${PATCHED_METHOD} descriptor writable + configurable`);
   for (const [name, expected] of Object.entries(VERIFIED_BASIC_METHOD_HASHES)) {
     const actual = methodHash(Basic.prototype[name]);
     report(actual === expected, `Basic.${name} fingerprint`, actual === expected ? actual.slice(0, 12) : `expected ${expected.slice(0, 12)}, found ${actual?.slice(0, 12) ?? 'missing'}`);
@@ -58,4 +58,4 @@ if (failures.length) {
   console.error(`\nINCOMPATIBLE: ${failures.length} check(s) failed. The global plugin will stay disabled and stock Basic will run unchanged. Re-read the upstream seam before refreshing fingerprints; do not only widen a version range.`);
   process.exit(1);
 }
-console.log('\nCOMPATIBLE: admitted versions, host seam shape and all five Basic fingerprints match. Run npm run test:host for the full behavioral suite before a release.');
+console.log(`\nCOMPATIBLE: admitted versions, host seam shape and all ${Object.keys(VERIFIED_BASIC_METHOD_HASHES).length} Basic fingerprints match. Run npm run test:host for the full behavioral suite before a release.`);

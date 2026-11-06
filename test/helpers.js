@@ -22,8 +22,10 @@ export class FakeSession {
     return event.seq;
   }
   checkpoint(tokens = 141) { return this.add('user/message', tokens, [{ type: 'text', text: 'old checkpoint' }], { kind: 'compact-checkpoint' }); }
-  measure() { const nodes = this.surface.nodes.map((seq) => ({ seq, tokens: this.prices.get(seq), heuristicTokens: this.prices.get(seq) }));
-    return { nodes, totalTokens: this.forcedPressure ?? nodes.reduce((sum, n) => sum + n.tokens, 0) + 1000 }; }
+  // Like the real meter, the total depends on the envelope being priced: a route can add tool/image
+  // pricing. `config.surcharge` stands in for that; the fixed +1000 is the request envelope itself.
+  measure(header = this.header) { const nodes = this.surface.nodes.map((seq) => ({ seq, tokens: this.prices.get(seq), heuristicTokens: this.prices.get(seq) }));
+    return { nodes, totalTokens: this.forcedPressure ?? nodes.reduce((sum, n) => sum + n.tokens, 0) + 1000 + (header?.config?.surcharge ?? 0) }; }
 }
 export const pairing = {
   before(session, seq) { return balance(session, session.surface.nodes.indexOf(seq)); },
@@ -44,17 +46,29 @@ export function fixture(config = {}, dependencies = {}) {
   session.add('system/message', 1000);
   session.add('user/message', 240000);
   session.add('user/message', 10000);
-  const state = { calls: 0, stock: [], flushes: 0, now: 0, logs: [], commands: [], summary: async () => 'short summary' };
+  const state = { calls: 0, stock: [], flushes: 0, now: 0, logs: [], commands: [], measured: [], summary: async () => 'short summary' };
   const ctx = {
     logger: { info: (message) => state.logs.push(message), warn: (message) => state.logs.push(message) },
     llm: { resolveModelInfo: async () => ({ context: { contextWindow: 262144 }, defaultMaxTokens: 32768 }) },
-    tokenMeter: { measure: (s) => s.measure() },
+    tokenMeter: { measure: (s, header) => { state.measured.push(header); return s.measure(header); } },
     get: (key) => key === 'commands' ? { register: (definition) => { state.commands.push(definition); return () => {}; } } : state[key],
     effect: (fn) => { const iterator = fn(); iterator.next(); },
   };
   class FakeBasic {
     constructor(context, source) { this.ctx = context; this.config = { maxTokens: 65536, auto: true, ...source }; }
-    async compactIfNeeded(agent, trigger) { state.stock.push(trigger); return state.stockResult ?? null; }
+    // Mirrors DSH 0.2.2-rc.1: the pressure trigger is dispatched to compactPressure(); the
+    // model-switch hook calls compactPressure() directly; overflow recovery is separate.
+    async compactIfNeeded(agent, trigger, signal) {
+      switch (trigger) {
+        case 'pressure': return this.compactPressure(agent, agent.session.requestHeader(), signal, false);
+        case 'context-overflow': state.stock.push(trigger); return state.stockResult ?? null;
+        default: throw new TypeError(`unknown compaction trigger: ${trigger}`);
+      }
+    }
+    async compactPressure(agent, header, signal, requireBelowThreshold) {
+      state.stock.push(requireBelowThreshold ? 'model-switch' : 'pressure');
+      return state.stockResult ?? null;
+    }
     async summarize(input, agent, signal) { state.calls++; return state.summary(input, agent, signal); }
     async compactRegion(start, end, agent, signal) {
       const s = agent.session;
@@ -66,7 +80,7 @@ export function fixture(config = {}, dependencies = {}) {
         const i = s.surface.nodes.indexOf(start), j = s.surface.nodes.indexOf(end);
         const shadowedSeqs = s.surface.nodes.slice(i, j + 1);
         s.log('compaction/summary');
-        const newSeq = s.checkpoint(100);
+        const newSeq = s.checkpoint(state.checkpointTokens ?? 100);
         s.surface.nodes.pop();
         s.surface.nodes.splice(i, j - i + 1, newSeq);
         s.surface.replaceGeneration++;

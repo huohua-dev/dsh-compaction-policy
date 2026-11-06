@@ -115,9 +115,13 @@ export function resolveBudget(policy, contextWindow, requestedOutputTokens) {
   }
   return Object.freeze({ contextWindow, requestedOutputTokens, reservedOutputTokens, thresholdTokens, retainTokens });
 }
-export function routedTarget(session) {
-  const config = session.requestHeader()?.config;
+/** The exact provider/model one request envelope routes to, or undefined when unroutable. */
+export function headerTarget(header) {
+  const config = header?.config;
   return typeof config?.provider === 'string' && config.provider.length > 0
     && typeof config.model === 'string' && config.model.length > 0
     ? { provider: config.provider, model: config.model } : undefined;
+}
+export function routedTarget(session) {
+  return headerTarget(session.requestHeader());
 }

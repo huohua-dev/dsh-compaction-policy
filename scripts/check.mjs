@@ -38,6 +38,6 @@ for (const name of ['@deepseek-ai/dsh-compaction-basic', '@deepseek-ai/dsh-compa
   if (pkg.peerDependencies[name] !== DSH_RANGE) throw new Error(`Peer ${name} must use the shared host range (${DSH_RANGE}), not an exact build.`);
 }
 if (pkg.peerDependencies['@deepseek-ai/cordis'] !== CORDIS_RANGE) {
-  throw new Error(`Cordis must stay on the shared 4.0.x patch range (${CORDIS_RANGE}).`);
+  throw new Error(`Cordis must stay on the shared verified range (${CORDIS_RANGE}).`);
 }
 console.log('Syntax, package inventory, host ranges, and single-global bundle checks passed.');

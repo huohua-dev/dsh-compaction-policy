@@ -10,7 +10,7 @@ npm run pack:check
 
 ## Test against a real DSH host
 
-Set `DSH_HOST_ROOT` to the directory containing the **installed host's** package manifest and `node_modules`. Do not point it at a profile that contains only plugin dependencies. The admitted host range is DSH **`^0.2.1-rc.1`** (the 0.2.x line) with Cordis **4.0.x**; feature activation additionally requires the five verified Basic fingerprints.
+Set `DSH_HOST_ROOT` to the directory containing the **installed host's** package manifest and `node_modules`. Do not point it at a profile that contains only plugin dependencies. The admitted host range is DSH **`^0.2.2-rc.1`** (the 0.2.x line from that build on) with Cordis **4.0.x / 4.1.x**; feature activation additionally requires the seven verified Basic fingerprints. Admitted 0.2.1 hosts (0.2.1-rc.1 – 0.2.1-rc.5) belong to the v0.2.2 plugin tag. The 0.2.2 alpha builds have the new Basic implementation but unverified Cordis prereleases, so this port does not admit them.
 
 For an ordinary filesystem installation:
 
@@ -44,12 +44,20 @@ ELECTRON_RUN_AS_NODE=1 \
 ```
 
 - **All checks pass** → the bump changed only version labels (diff the published `@deepseek-ai/dsh-compaction*` tarballs to confirm). No source change is needed; run the full `test:host` suite and record the acceptance below.
-- **A fingerprint fails** → an upstream seam really moved. The shipped plugin will stay loaded but inert on that host, so there is no fire to put out. Re-read the changed upstream implementation and re-run the behavioral suite *before* refreshing any fingerprint; never re-record a hash just to make the gate green.
+- **A fingerprint fails** → an upstream seam really moved. The shipped plugin will stay loaded but inert on that host, so there is no fire to put out. Re-read the changed upstream implementation and re-run the behavioral suite *before* refreshing any fingerprint; never re-record a hash just to make the gate green. The quickest way to see what moved is to diff the published `@deepseek-ai/dsh-compaction-basic` tarballs of the two builds (`npm view` or the registry JSON, then `diff -ru`); that is how the 0.2.2-rc.1 `compactPressure` split and the new model-switch hook were found.
 - **A version falls outside the range** → that is a new host generation. Review it as such; widening `DSH_RANGE` in [host-version.js](<src/host-version.js>) and the matching `package.json` fields is the last step, after the fingerprints and suite pass.
 
 `package.json` declares `engines.dsh` because the host evaluates that field alone (with prereleases included) before importing plugin code; exact peer pins were the original cause of upgrade-time incompatibility errors. Keep `engines.dsh`, the three `dsh-*` peers and `DSH_RANGE` identical—`npm run check` enforces it.
 
 ## Current acceptance record
+
+2026-11-06, DSH 0.2.2-rc.1 (Cordis 4.1.0, schemastery 3.19.0), Electron Node 24.21.0 against the installed ASAR host:
+
+- Upstream diff 0.2.1-rc.5 → 0.2.2-rc.1: `@deepseek-ai/dsh-compaction` is byte-identical. `dsh-compaction-basic` changes include: pressure logic moved from `compactIfNeeded` into `compactPressure(agent, header, signal, requireBelowThreshold)`, a prepended `agent/request` listener now checks history before a provider/model switch, and the output reservation reads the priced header. `compactRegion`, `regionDependencies`, `summarize` and `compactNow` fingerprints are unchanged. The installed host's `lib/index.js` hash equals the published 0.2.2-rc.1 tarball's.
+- Cordis 4.0.5 → 4.1.0 differs substantially, but the two seams the plugin reads (`Symbol.for('cordis.original')`, `ctx.root`) are textually identical and the actual-Cordis lifecycle tests pass on 4.1.0.
+- Plugin 0.2.2 on this host, before the port: `compat:host` failed `cordis in ~4.0.4` and `Basic.compactIfNeeded`. With only those two gates relaxed the real-host suite was 32/34: `mode: stock` threw `this.compactPressure is not a function`, and model switches were not covered at all.
+- After the port: `compat:host` 17/17, real-host suite 48/48, dependency-free tests 77/77. Selected mutations of the switch bypass, bridge entry, guard exemption, refusal, native fallback, attempt budget, in-flight rule and dry-run were each caught (see CHANGELOG).
+- Still not covered: a live GUI session or a real model. Everything above is a synthetic session with a scripted model.
 
 2026-10-17, DSH 0.2.1-rc.2 (Cordis 4.0.5, schemastery 3.18.5), Electron Node mode against the installed ASAR host:
 
@@ -76,11 +84,11 @@ ELECTRON_RUN_AS_NODE=1 \
 - [policy.js](<src/policy.js>): strict configuration and pure budget arithmetic.
 - [selection.js](<src/selection.js>): useful, balanced prefix selection and actual replay-input fingerprints.
 - [guard.js](<src/guard.js>): one bounded failure record per live session; exponential cooldown.
-- [engine.js](<src/engine.js>): thin Basic subclass; official region/manual/overflow transactions are reused.
-- [host-version.js](<src/host-version.js>): the single source for host admission ranges (`^0.2.1-rc.1`, Cordis 4.0.x) shared by the manifest check, root gate and global gate.
+- [engine.js](<src/engine.js>): thin Basic subclass that overrides `compactPressure`, the seam shared by the between-step check and the model-switch check; official region/manual/overflow transactions are reused, and `compactIfNeeded` is deliberately not overridden so overflow recovery stays native.
+- [host-version.js](<src/host-version.js>): the single source for host admission ranges (`^0.2.2-rc.1`, Cordis 4.0.x / 4.1.x) shared by the manifest check, root gate and global gate.
 - [policy-fields.js](<src/policy-fields.js>): config schema fields shared without making the global entry import the root backend.
 - [index.js](<src/index.js>): opt-in root backend; range + fingerprint gate fails loudly because selecting it is explicit.
-- [global-adapter.js](<src/global-adapter.js>) / [global.js](<src/global.js>): fingerprint-verified original-method bridge, per-runtime ownership and the sole default plugin lifecycle. The global entry converts `UnsupportedHostError` into an inert disable so host drift degrades to stock compaction instead of a startup failure.
+- [global-adapter.js](<src/global-adapter.js>) / [global.js](<src/global.js>): fingerprint-verified original-method bridge that patches exactly `compactPressure`, per-runtime ownership and the sole default plugin lifecycle. The global entry converts `UnsupportedHostError` into an inert disable so host drift degrades to stock compaction instead of a startup failure.
 
 Global integration uses a fingerprint-verified method adapter, not a public stable replacement API. Do not broaden host ranges or refresh method fingerprints without reading and exercising the corresponding implementations, and never reintroduce an exact host build in `engines.dsh`, the peers or a runtime gate. Never overwrite an unrelated method wrapper on disposal. Keep logs, debugging snapshots and intermediate design documents out of commits; use ignored `.cache/` for local experiments.
 
@@ -90,7 +98,7 @@ Do not patch request headers, capacities, token prices or global fetch to change
 
 Upstream automatic region compaction does not repeat its signal check after its final async summary boundary. A summarizer-only signal check still leaves a microtask race before commit. The subclass scopes a signal to `compactRegion` and checks it through the region's existing **synchronous pre-commit measurement**. It forwards the original meter values unchanged. Manual compaction already has its own final check. Tests sweep multiple microtask timings to prevent regressing this detail.
 
-This depends on the verified upstream transaction ordering (unchanged since 0.2.0-rc.2). Re-read and re-test the upstream implementation when a fingerprint changes; do not call these internal details a stable API.
+This depends on the verified upstream transaction ordering (unchanged from 0.2.0-rc.2 through 0.2.2-rc.1). Re-read and re-test the upstream implementation when a fingerprint changes; do not call these internal details a stable API.
 
 ## Release
 

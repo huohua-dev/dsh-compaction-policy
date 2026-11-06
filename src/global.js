@@ -85,7 +85,7 @@ export default class GlobalCompactionPolicy {
     if (disabled) {
       ctx.logger?.warn(`[compaction-policy] global adapter disabled; stock Basic compaction is unchanged. ${disabled.message}`);
     } else {
-      ctx.logger?.info(`[compaction-policy] global official-Basic adapter enabled on DSH compaction ${HOST_VERSIONS.compaction} / Cordis ${HOST_VERSIONS.cordis}; existing/future official engines covered without preset switching. Custom backends are not replaced.`);
+      ctx.logger?.info(`[compaction-policy] global official-Basic adapter enabled on DSH compaction ${HOST_VERSIONS.compaction} / Cordis ${HOST_VERSIONS.cordis}; existing/future official engines covered (background pressure and model-switch checks) without preset switching. Custom backends are not replaced.`);
     }
   }
 }

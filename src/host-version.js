@@ -5,16 +5,24 @@
 //
 // Keep DSH_RANGE in sync with package.json (`engines.dsh` and the dsh-*
 // peers). scripts/check.mjs enforces that invariant. The host evaluates
-// `engines.dsh` with prereleases included, so ^0.2.1-rc.1 admits the whole
-// 0.2.x host line (rc.2, the 0.2.1 release, later 0.2.x builds, ...).
-export const DSH_RANGE = '^0.2.1-rc.1';
-export const DSH_MIN_VERSION = '0.2.1-rc.1';
+// `engines.dsh` with prereleases included, so ^0.2.2-rc.1 admits the whole
+// 0.2.x host line from that build on (later rcs, the 0.2.2 release, 0.2.x ...).
+//
+// The floor moved to the fully tested DSH 0.2.2-rc.1 host in plugin 0.2.3.
+// 0.2.2-alpha.2/alpha.3 already contain the same compactPressure implementation,
+// but ship unverified Cordis prereleases and are deliberately not admitted.
+// Plugin 0.2.2 remains the build for admitted 0.2.1 hosts; their pressure logic
+// lives inside compactIfNeeded rather than compactPressure.
+export const DSH_RANGE = '^0.2.2-rc.1';
+export const DSH_MIN_VERSION = '0.2.2-rc.1';
 
-// Cordis stays on its 4.0.x patch line: lib/index.js is byte-identical across
-// 4.0.4 and 4.0.5, so a patch bump cannot move the runtime-root /
-// cordis.original seams this plugin depends on. A 4.1 host should be reviewed
-// rather than silently admitted.
-export const CORDIS_RANGE = '~4.0.4';
+// Cordis: the 4.0.x patch line (lib/index.js is byte-identical across 4.0.4 and
+// 4.0.5) plus the 4.1 line DSH 0.2.2-rc.1 ships. 4.1.0 rewrote much of Cordis'
+// internals, but the two seams this plugin touches - the `cordis.original`
+// realm-proxy symbol and `ctx.root` - read identically in 4.0.5 and 4.1.0 and
+// the real-host suite passes on it. A 4.2 host should be reviewed rather than
+// silently admitted.
+export const CORDIS_RANGE = '~4.0.4 || ~4.1.0';
 
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
@@ -60,7 +68,7 @@ export function compareSemver(left, right) {
 const DSH_MIN = parseSemver(DSH_MIN_VERSION);
 
 // The runtime counterpart of DSH_RANGE for the host generation this adapter
-// was built against: the 0.2.x line, at or after 0.2.1-rc.1.
+// was built against: the 0.2.x line, at or after 0.2.2-rc.1.
 export function isSupportedDshVersion(version) {
   const parsed = parseSemver(version);
   return parsed !== null
@@ -73,9 +81,8 @@ export function isSupportedCordisVersion(version) {
   const parsed = parseSemver(version);
   return parsed !== null
     && parsed.major === 4
-    && parsed.minor === 0
-    && parsed.patch >= 4
-    && parsed.prerelease.length === 0;
+    && parsed.prerelease.length === 0
+    && (parsed.minor === 1 || (parsed.minor === 0 && parsed.patch >= 4));
 }
 
 /** Return human-readable admission failures; an empty list admits the host. */
