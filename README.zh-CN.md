@@ -63,7 +63,7 @@
 
 ## 安装
 
-通过 GitHub 分发，尚未发布 npm 包。**当前代码已准备为 v0.2.3，但标签尚未发布。** 发布后使用以下来源安装：
+通过 GitHub 分发，尚未发布 npm 包。安装 **v0.2.3 预发布标签**：
 
 ```text
 github:huohua-dev/dsh-compaction-policy#v0.2.3

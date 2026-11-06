@@ -64,7 +64,7 @@ Since DSH 0.2.2-rc.1, Basic also checks the history before a request moves to a 
 
 ## Install
 
-Distribution is via GitHub, not npm. **This checkout is prepared as v0.2.3; the tag is not published yet.** After publication, install using:
+Distribution is via GitHub, not npm. Install the **v0.2.3 prerelease tag**:
 
 ```text
 github:huohua-dev/dsh-compaction-policy#v0.2.3
