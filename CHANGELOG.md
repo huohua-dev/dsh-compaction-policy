@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.4 — 2026-12-13
+
+Port to the DSH 0.3.0-rc.1 host generation. DSH 0.3.0-rc.1 refused plugin 0.2.3 before importing it (`incompatible-version`: `engines.dsh` was `^0.2.2-rc.1`). Widening the range alone would not have been enough: on this host 0.2.3 also fails its Cordis range and two Basic fingerprints, and its adapter reads `ctx.root`, which Cordis 4.2 removed.
+
+What changed upstream (DSH 0.2.2-rc.1 → 0.3.0-rc.1; upgrade guides `v0.2.2-rc.2/cordis-root-and-intercept-metadata`, `v0.2.3-alpha.3/session-store-package`, `session-construction-data`, `session-data-package`, `v0.2.3-alpha.4/session-data-service-binding`, `session-state-map`, `v0.2.2-rc.1/session-append-overloads`, plus a diff of the published `dsh-compaction-basic` tarballs):
+
+- Cordis 4.2: `ctx.root` is gone; the root context is `ctx[Context.root]` (`Symbol.for('cordis.root')`). Reading `ctx.root` throws `cannot get property "root" without inject`.
+- `BasicCompactionEngine#summarize` (since 0.2.3-alpha.1) awaits a per-engine `answeredRoute` projection handle, registered in the constructor through `sessionProjections`, and summarizes on the route that last answered, then the latest header, then the agent options.
+- `_registerAutomaticCompaction` (since 0.2.3-alpha.3) checks model switches in `agent/pre-step` for the step's `modelSelection` instead of a prepended `agent/request` listener. It still prices the switched route through `compactPressure(agent, header, signal, true)` and refuses with `MODEL_SWITCH_COMPACTION_FAILED`.
+- Unchanged: `compactPressure`, `compactIfNeeded`, `compactRegion`, `regionDependencies`, `compactNow`, the tool-pairing helpers, the token meter's `measure(session, header)` contract, the `commands` and `agentPresets.serviceFor` APIs, and the policy's purpose (upstream still triggers at 0.8 / 65,536 headroom).
+
+Changes:
+
+- **Cordis root.** The adapter keys runtimes by `ctx[Symbol.for('cordis.root')]` instead of `ctx.root`.
+- **Engine state on the bridge.** Each policy call now carries the engine's `answeredRoute` alongside `config` and the caller's `ctx`, so the official `summarize` reached through `super` resolves its route exactly as on a stock engine. Without it every policy summary failed.
+- **Fingerprints.** `summarize` and `_registerAutomaticCompaction` were re-read and refreshed; the other five are unchanged. The adapter registry moved to ABI v3 (`…global-adapter.v3`) so a stale 0.2.3 copy can never share a manager with this bridge.
+- **Triage.** `npm run compat:host` also checks that Cordis' `Context.root` is `Symbol.for('cordis.root')`, the seam the adapter now reads.
+- **Admission.** DSH `^0.3.0-rc.1` (was `^0.2.2-rc.1`; 0.2.2 hosts keep v0.2.3), Cordis `~4.2.0`, schemastery `~3.20.0`. `engines.dsh`, the three `dsh-*` peers and the runtime gate stay identical.
+- **Tests.** The real-host suites build Sessions over writable Session data with the real `sessionData`, Session Store state and `sessionProjections` registry (`test/host-session.js`), drive model switches through `agent/pre-step` with a `modelSelection`, give synthetic assistant messages their model `source`, and wrap `Session.append` with a `Proxy` that keeps both overloads. Counts are unchanged: 77 dependency-free tests, 48 real-host tests.
+- No change to `config.policy` fields, defaults (`thresholdRatio 0.9`, `outputReserveCap 0`, `headroomTokens 0`, `pruneToolResults false`) or the status/reset commands.
+- Verified on DSH 0.3.0-rc.1 (Cordis 4.2.0, Node 26.14.0): `npm run compat:host` 18/18 (new: the Cordis root-symbol check); real-host suite 48/48 against the published 0.3.0-rc.1 packages.
+
 ## 0.2.3 — 2026-11-06
 
 Port to the DSH 0.2.2-rc.1 host generation. Plugin 0.2.2 went inert on it, as designed: the plugin stayed loaded and stock compaction ran, because Cordis 4.1.0 was outside its runtime gate and `Basic.compactIfNeeded` no longer matched its fingerprint. This release re-reads the new upstream seam and moves the policy onto it.

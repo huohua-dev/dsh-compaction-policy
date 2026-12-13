@@ -5,24 +5,23 @@
 //
 // Keep DSH_RANGE in sync with package.json (`engines.dsh` and the dsh-*
 // peers). scripts/check.mjs enforces that invariant. The host evaluates
-// `engines.dsh` with prereleases included, so ^0.2.2-rc.1 admits the whole
-// 0.2.x host line from that build on (later rcs, the 0.2.2 release, 0.2.x ...).
+// `engines.dsh` with prereleases included, so ^0.3.0-rc.1 admits the whole
+// 0.3.x host line from that build on (later rcs, the 0.3.0 release, 0.3.x ...).
 //
-// The floor moved to the fully tested DSH 0.2.2-rc.1 host in plugin 0.2.3.
-// 0.2.2-alpha.2/alpha.3 already contain the same compactPressure implementation,
-// but ship unverified Cordis prereleases and are deliberately not admitted.
-// Plugin 0.2.2 remains the build for admitted 0.2.1 hosts; their pressure logic
-// lives inside compactIfNeeded rather than compactPressure.
-export const DSH_RANGE = '^0.2.2-rc.1';
-export const DSH_MIN_VERSION = '0.2.2-rc.1';
+// The floor moved to the fully tested DSH 0.3.0-rc.1 host in plugin 0.2.4.
+// 0.2.3-alpha.4 and 0.3.0-alpha.1 already ship a byte-identical
+// dsh-compaction-basic, but they are unverified prereleases and are
+// deliberately not admitted. Plugin 0.2.3 remains the build for admitted
+// 0.2.2 hosts: there Basic still summarized with the latest request header and
+// checked model switches from a prepended `agent/request` listener.
+export const DSH_RANGE = '^0.3.0-rc.1';
+export const DSH_MIN_VERSION = '0.3.0-rc.1';
 
-// Cordis: the 4.0.x patch line (lib/index.js is byte-identical across 4.0.4 and
-// 4.0.5) plus the 4.1 line DSH 0.2.2-rc.1 ships. 4.1.0 rewrote much of Cordis'
-// internals, but the two seams this plugin touches - the `cordis.original`
-// realm-proxy symbol and `ctx.root` - read identically in 4.0.5 and 4.1.0 and
-// the real-host suite passes on it. A 4.2 host should be reviewed rather than
-// silently admitted.
-export const CORDIS_RANGE = '~4.0.4 || ~4.1.0';
+// Cordis: the 4.2 patch line DSH 0.3.0-rc.1 ships. 4.2 removed `ctx.root`
+// (the root context is now `ctx[Context.root]`, i.e. the global
+// `Symbol.for('cordis.root')`); the realm-proxy symbol `cordis.original` is
+// unchanged. A 4.3 host should be reviewed rather than silently admitted.
+export const CORDIS_RANGE = '~4.2.0';
 
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
@@ -68,12 +67,12 @@ export function compareSemver(left, right) {
 const DSH_MIN = parseSemver(DSH_MIN_VERSION);
 
 // The runtime counterpart of DSH_RANGE for the host generation this adapter
-// was built against: the 0.2.x line, at or after 0.2.2-rc.1.
+// was built against: the 0.3.x line, at or after 0.3.0-rc.1.
 export function isSupportedDshVersion(version) {
   const parsed = parseSemver(version);
   return parsed !== null
     && parsed.major === 0
-    && parsed.minor === 2
+    && parsed.minor === 3
     && compareSemver(parsed, DSH_MIN) >= 0;
 }
 
@@ -81,8 +80,8 @@ export function isSupportedCordisVersion(version) {
   const parsed = parseSemver(version);
   return parsed !== null
     && parsed.major === 4
-    && parsed.prerelease.length === 0
-    && (parsed.minor === 1 || (parsed.minor === 0 && parsed.patch >= 4));
+    && parsed.minor === 2
+    && parsed.prerelease.length === 0;
 }
 
 /** Return human-readable admission failures; an empty list admits the host. */

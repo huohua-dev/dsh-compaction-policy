@@ -4,9 +4,9 @@
 
 **An experimental global compaction policy for DeepSeek Harness.** Keep the official Basic summarizer, checkpoint records, tool pairing, token meter, UI event protocol, native `/compact`, and overflow recovery. Change proactive budgeting, range selection, and no-progress retries—without selecting a special preset.
 
-**Experimental v0.2.3.** Ported to the DSH **0.2.2-rc.1** host generation. The bundle load-admits the DSH **`^0.2.2-rc.1`** host line (0.2.x from that build on, including later release candidates) and Cordis **`4.0.x` / `4.1.x`**; the policy then *activates* only when seven Basic method fingerprints match the verified implementation. A host bump that changes only version labels needs no plugin update, and an unrecognized host build leaves the plugin loaded but inert on stock Basic instead of failing startup. Actual-host tests with synthetic sessions and scripted model responses have passed. **This is not proof of live GUI behavior or summary quality on a native Windows/real-model session.** No lossless-summary or larger-context-window claim is made.
+**Experimental v0.2.4.** Ported to the DSH **0.3.0-rc.1** host generation. The bundle load-admits the DSH **`^0.3.0-rc.1`** host line (0.3.x from that build on, including later release candidates) and Cordis **`4.2.x`**; the policy then *activates* only when seven Basic method fingerprints match the verified implementation. A host bump that changes only version labels needs no plugin update, and an unrecognized host build leaves the plugin loaded but inert on stock Basic instead of failing startup. Actual-host tests with synthetic sessions and scripted model responses have passed. **This is not proof of live GUI behavior or summary quality on a native Windows/real-model session.** No lossless-summary or larger-context-window claim is made.
 
-> **Running DSH 0.2.1-rc.1 – 0.2.1-rc.5?** Stay on [v0.2.2](<CHANGELOG.md>). The 0.2.2 generation moved pressure logic into `compactPressure` and added a model-switch check. Alpha.2/alpha.3 already contain that implementation, but ship unverified Cordis prereleases; this port deliberately starts at the tested 0.2.2-rc.1 host.
+> **Running an older DSH?** On DSH 0.2.2-rc.1 – 0.2.x stay on [v0.2.3](<CHANGELOG.md>) (it activates on 0.2.2-rc.1 – 0.2.2-rc.5 and stays loaded but inert on the 0.2.3 alpha builds); on 0.2.1-rc.1 – 0.2.1-rc.5 stay on v0.2.2. The 0.3 generation changed how Basic picks its summary route and where it checks model switches, and Cordis 4.2 removed `ctx.root`. 0.2.3-alpha.4 and 0.3.0-alpha.1 already ship the same Basic implementation, but they are unverified prereleases; this port deliberately starts at the tested 0.3.0-rc.1 host.
 
 ## What installation changes
 
@@ -18,7 +18,7 @@ The default bundle installs exactly **one root plugin**:
   config: {}
 ```
 
-- **Global policy:** covers eligible existing and future official Basic instances in the **same Cordis runtime**, including ordinary presets. It uses Basic's native pressure mechanism, adds no compaction engine or automatic compaction listener, and does not switch presets. Exactly one host method is patched, Basic's `compactPressure`, which both automatic checks pass through: the between-step pressure check and (DSH 0.2.2+) the check before switching to another model. Manual `/compact` and confirmed-overflow recovery never reach it and stay entirely native.
+- **Global policy:** covers eligible existing and future official Basic instances in the **same Cordis runtime**, including ordinary presets. It uses Basic's native pressure mechanism, adds no compaction engine or automatic compaction listener, and does not switch presets. Exactly one host method is patched, Basic's `compactPressure`, which both automatic checks pass through: the between-step pressure check and (DSH 0.2.2+) the check before a step switches to another model. Manual `/compact` and confirmed-overflow recovery never reach it and stay entirely native.
 - **No special preset:** the package registers no preset and does not filter the preset registry. Continue using your normal presets.
 - Your **current default provider and preset stay unchanged**. Main-request output limits, reasoning effort, provider/model selection, and token accounting are not rewritten.
 
@@ -54,7 +54,7 @@ Defaults are **`thresholdRatio: 0.9`, `outputReserveCap: 0`, `headroomTokens: 0`
 
 ### Model switches (DSH 0.2.2+)
 
-Since DSH 0.2.2-rc.1, Basic also checks the history before a request moves to a different provider/model, pricing the **proposed** envelope against the **target** route's window and refusing the switch if compaction cannot bring it under the threshold. Left alone, that check would compact at the stock threshold (41% of a 1,000,000-token window for a route that declares a 524,288-token output cap) no matter what this plugin does for ordinary steps. Under the policy:
+Since DSH 0.2.2-rc.1, Basic also checks the history before a request moves to a different provider/model (since 0.3.0-rc.1 at the start of the step that uses the newly selected model), pricing the **proposed** envelope against the **target** route's window and refusing the switch if compaction cannot bring it under the threshold. Left alone, that check would compact at the stock threshold (41% of a 1,000,000-token window for a route that declares a 524,288-token output cap) no matter what this plugin does for ordinary steps. Under the policy:
 
 - The target route's **policy threshold** decides whether anything runs: switching between 1M-class models at 60% of the window compacts nothing; switching to a 100K-window route at 95K tokens compacts first.
 - When compaction is needed, it uses the same selection and the **same attempt budget as native Basic** (`compactionRetries + 1`), judged against the policy threshold. If it cannot end below the threshold, the switch is **refused with the host's own error** (`MODEL_SWITCH_COMPACTION_FAILED`), exactly like stock.
@@ -64,10 +64,10 @@ Since DSH 0.2.2-rc.1, Basic also checks the history before a request moves to a 
 
 ## Install
 
-Distribution is via GitHub, not npm. Install the **v0.2.3 prerelease tag**:
+Distribution is via GitHub, not npm. Install the **v0.2.4 prerelease tag**:
 
 ```text
-github:huohua-dev/dsh-compaction-policy#v0.2.3
+github:huohua-dev/dsh-compaction-policy#v0.2.4
 ```
 
 ### Desktop-managed profile
@@ -81,7 +81,7 @@ After loading, use your existing normal preset. No special preset selection is r
 For a web profile **not managed by Electron/Desktop**:
 
 ```sh
-dsh plugin --profile web add github:huohua-dev/dsh-compaction-policy#v0.2.3
+dsh plugin --profile web add github:huohua-dev/dsh-compaction-policy#v0.2.4
 ```
 
 Reload/restart that existing host. This CLI example is not an alternative installation path for Desktop.
@@ -146,6 +146,10 @@ After a host upgrade, `status` is also the compatibility answer: `enabled: true`
 
 On disposal, the global policy becomes **inactive first**, then drains in-flight work before safe restoration. Foreign wrappers are not overwritten: if another plugin has wrapped a patched method, this plugin's wrapper stays **inert until safe restoration or restart**. Disabling does not forcibly rebind running agents.
 
+## Upgrade from 0.2.3
+
+0.2.4 needs DSH **0.3.0-rc.1 or later**; DSH 0.3 rejects v0.2.3 at admission (`incompatible-version`, `engines.dsh: ^0.2.2-rc.1`), and an older host rejects v0.2.4 the same way, so keep v0.2.3 on 0.2.2 hosts. There are no configuration changes: the `config.policy` fields, defaults, the status/reset command and the install steps are the same. The port follows three host changes: Cordis 4.2 replaced `ctx.root` with `ctx[Context.root]`, Basic's summary hook now reads its route from a per-engine answered-route projection (the summary goes to the route that last answered unless a summary route is configured), and the model-switch check moved into `agent/pre-step`. Update the GitHub source to `#v0.2.4` through the Desktop plugin manager UI, re-enable the bundle if the refusal disabled it, **fully quit and restart Desktop**, then run `/compaction-policy-global status`: `enabled: true` confirms the verified fingerprints matched.
+
 ## Upgrade from 0.2.2
 
 0.2.3 needs DSH **0.2.2-rc.1 or later**; an older host rejects the bundle at admission (`engines.dsh`), so keep v0.2.2 there. There are no configuration changes: the `config.policy` fields, the status command and the install steps are the same. What changes is where the policy attaches (`compactPressure` instead of `compactIfNeeded`, which is no longer patched) and that model switches are now covered. After updating through the Desktop plugin manager UI, **fully quit and restart Desktop**, then run `/compaction-policy-global status`: `enabled: true` confirms the verified fingerprints matched.
@@ -178,7 +182,7 @@ Uninstalling does not delete or rewrite session logs, migrate test-preset identi
 
 Summary quality and provider capacity remain model/upstream concerns. Meter values are host estimates; the plugin does not falsify token counts, lower main-request reasoning, add a compression service, wrap global `fetch`, patch ASAR, or ship another DSH kernel. Host plugins run with host privileges; model tool approvals do **not** sandbox them.
 
-Compatibility has two separate layers. The declared DSH range only decides whether the bundle may load, so release-candidate and patch bumps inside the 0.2.x host line no longer need a plugin re-pin. The seven-method fingerprints (the patched `compactPressure`, the dispatcher `compactIfNeeded`, the listener wiring `_registerAutomaticCompaction`, and four transaction-related methods, including the native manual entry checked for compatibility but not intercepted globally) decide whether the policy may activate: they are a deliberate safety gate, not a promise that changed upstream internals are supported. If a fingerprint ever differs, the policy fails safe to stock behavior and the new seam must be re-read and re-tested before the fingerprint is refreshed—never merely widened or re-recorded blind. Actual-host synthetic tests do not establish live UI or native Windows summary quality.
+Compatibility has two separate layers. The declared DSH range only decides whether the bundle may load, so release-candidate and patch bumps inside the 0.3.x host line no longer need a plugin re-pin. The seven-method fingerprints (the patched `compactPressure`, the dispatcher `compactIfNeeded`, the listener wiring `_registerAutomaticCompaction`, and four transaction-related methods, including the native manual entry checked for compatibility but not intercepted globally) decide whether the policy may activate: they are a deliberate safety gate, not a promise that changed upstream internals are supported. If a fingerprint ever differs, the policy fails safe to stock behavior and the new seam must be re-read and re-tested before the fingerprint is refreshed—never merely widened or re-recorded blind. Actual-host synthetic tests do not establish live UI or native Windows summary quality.
 
 ```sh
 npm test

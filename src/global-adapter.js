@@ -7,13 +7,14 @@ import { createHash } from 'node:crypto';
 import { createPolicyEngine } from './engine.js';
 import { resolveConfig } from './policy.js';
 
-const KEY = Symbol.for('dsh-compaction-policy.global-adapter.v2');
-// The single patched seam. DSH 0.2.2-rc.1 funnels both automatic triggers into
+const KEY = Symbol.for('dsh-compaction-policy.global-adapter.v3');
+// The single patched seam. DSH funnels both automatic triggers into
 // BasicCompactionEngine#compactPressure: the between-step check reaches it
 // through compactIfNeeded('pressure'), and the model-switch check calls it
-// directly with the proposed request header. Confirmed-overflow recovery and
-// manual compaction never pass through it, so they stay untouched by
-// construction.
+// directly with the header of the newly selected route (since DSH 0.3.0-rc.1
+// from the `agent/pre-step` listener, before the step commits its input).
+// Confirmed-overflow recovery and manual compaction never pass through it, so
+// they stay untouched by construction.
 export const PATCHED_METHOD = 'compactPressure';
 // Originals the policy facade reaches through `super` (via a frozen bridge).
 const BRIDGED = [PATCHED_METHOD, 'compactRegion', 'regionDependencies', 'summarize', 'compactNow'];
@@ -23,8 +24,23 @@ const BRIDGED = [PATCHED_METHOD, 'compactRegion', 'regionDependencies', 'summari
 // the model-switch hook), so a change to either is a change to the seam.
 const WIRING = ['compactIfNeeded', '_registerAutomaticCompaction'];
 const CHECKED = [...BRIDGED, ...WIRING];
+// Per-engine state the bridged originals read through `this`, forwarded onto
+// every policy call so `super` sees the live engine's values. `ctx` is taken
+// from the receiver instead (caller-context injection). `answeredRoute` is the
+// projection handle Basic#summarize awaits since DSH 0.3.0-rc.1 (registered in
+// the Basic constructor); without it the summary target cannot be resolved.
+const ENGINE_STATE = ['config', 'answeredRoute'];
 const raw = value => value?.[Symbol.for('cordis.original')] ?? value;
-const rootOf = ctx => raw(ctx?.root);
+// Cordis 4.2 removed `ctx.root` (reading it throws without an inject); the
+// root context is `ctx[Context.root]`, the global symbol `cordis.root`. Read it
+// by symbol so this module needs no Cordis import.
+const ROOT = Symbol.for('cordis.root');
+const rootOf = ctx => raw(ctx?.[ROOT]);
+const withEngineState = (call, ctx, engine) => {
+  call.ctx = ctx;
+  for (const name of ENGINE_STATE) call[name] = engine[name];
+  return call;
+};
 const hash = fn => createHash('sha256').update(Function.prototype.toString.call(fn)).digest('hex');
 
 /** Marks a host/environment mismatch that must disable the policy, not the host. */
@@ -36,20 +52,24 @@ export class UnsupportedHostError extends Error {
   }
 }
 
-// Verified against the shipped Basic implementation of DSH 0.2.2-rc.1 (its
-// dsh-compaction-basic lib is byte-identical in 0.2.2-alpha.2 / alpha.3). The
-// name is version-neutral on purpose: an upstream build whose methods still
+// Verified against the shipped Basic implementation of DSH 0.3.0-rc.1 (its
+// dsh-compaction-basic lib is byte-identical in 0.2.3-alpha.4 / 0.3.0-alpha.1).
+// The name is version-neutral on purpose: an upstream build whose methods still
 // fingerprint identically needs no plugin change, whatever its version label
-// says. Plugin 0.2.2 carries the previous generation's hashes
-// (0.2.0-rc.2 - 0.2.1-rc.5), where pressure logic lived inside compactIfNeeded.
+// says. Against DSH 0.2.2-rc.1 (plugin 0.2.3) two methods were re-read:
+// `summarize` now resolves its target from the answered-route projection
+// (ENGINE_STATE above), and `_registerAutomaticCompaction` moved the
+// model-switch check from a prepended `agent/request` listener into
+// `agent/pre-step`, still calling compactPressure(agent, header, signal, true).
+// The other five methods are unchanged since 0.2.2-rc.1.
 export const VERIFIED_BASIC_METHOD_HASHES = Object.freeze({
   compactIfNeeded: 'e636f930c50bcb06d280923ff970acde8645921826d6ea6ce07a8a8301736d4d',
   compactPressure: 'b54fea7b67c72f32a563384d0c00d0025337df2f7e7905b091df8eae78863212',
   compactRegion: 'a247e99c98e56c0236fae5eaa00a2de25f2bff26f8069fb8f637b759cf5a4efa',
   regionDependencies: '808f10f4e9550664dfd4054f624deb2b45283bef7fb6541fbce9f41a9a7dea13',
-  summarize: 'ae745613f2a453b5beeb5de758b30c06bf7b8ff40498de404b7b63423f1cdb07',
+  summarize: '3554bfe576defb0522e5674602c5c8539c79e97f8ebe67c25b0fc3e84e7b8d96',
   compactNow: '5c34231543f1d21c8e77404aae5f1b0bca4fbbce0514f8ae7fd6cb3bf7a4240a',
-  _registerAutomaticCompaction: '76526bd6109b69c40b796b8f70152515a6a08d4f9d9157fee8bc5a2e1e2b56e9',
+  _registerAutomaticCompaction: '9f1c76605d2b386ee96881c78ec736a5fb71ce613d21f1c24ac1b9416eb20c2a',
 });
 
 /** Hash one host method exactly as the activation gate does. */
@@ -106,10 +126,10 @@ function waitForPending(pending, signal) {
 function registry() {
   let value = globalThis[KEY];
   if (value === undefined) {
-    value = { abi: 2, managers: new WeakMap() };
+    value = { abi: 3, managers: new WeakMap() };
     Object.defineProperty(globalThis, KEY, { value, configurable: false, writable: false });
   }
-  if (value?.abi !== 2 || !(value.managers instanceof WeakMap)) throw new UnsupportedHostError('compaction-policy: incompatible adapter registry');
+  if (value?.abi !== 3 || !(value.managers instanceof WeakMap)) throw new UnsupportedHostError('compaction-policy: incompatible adapter registry');
   return value.managers;
 }
 
@@ -175,10 +195,9 @@ export function installGlobalAdapter({ BasicCompactionEngine: Basic, toolPairing
         facade.policyConfig = owner.config;
         owner.facades.set(engine, facade);
       }
-      const call = Object.create(facade);
-      // Retain caller-context injection and exact existing summary config.
-      call.ctx = receiver.ctx;
-      call.config = engine.config;
+      // Retain caller-context injection, the exact existing summary config and
+      // the engine's own answered-route projection.
+      const call = withEngineState(Object.create(facade), receiver.ctx, engine);
       const promise = Promise.resolve().then(() => call.compactPressure(...args));
       owner.pending.set(agent.session, promise);
       owner.inFlight.add(promise);
@@ -216,10 +235,7 @@ export function installGlobalAdapter({ BasicCompactionEngine: Basic, toolPairing
       const original = raw(engine);
       const facade = owner.facades.get(original);
       if (!facade) return;
-      const call = Object.create(facade);
-      call.ctx = engine.ctx;
-      call.config = original.config;
-      return call.reset(session);
+      return withEngineState(Object.create(facade), engine.ctx, original).reset(session);
     },
     dispose() {
       if (disposal) return disposal;

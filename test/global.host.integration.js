@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
-import { Session } from '@deepseek-ai/dsh-session';
 import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner';
 import { BasicCompactionEngine as Basic } from '@deepseek-ai/dsh-compaction-basic';
@@ -9,6 +8,7 @@ import { toolPairingBalancedBefore, toolPairingBalancedAfter } from '@deepseek-a
 import { createPolicyEngine } from '../src/engine.js';
 import { installGlobalAdapter as install, VERIFIED_BASIC_METHOD_HASHES, GLOBAL_DEFAULTS } from '../src/global-adapter.js';
 import GlobalPlugin, { HOST_VERSIONS } from '../src/global.js';
+import { mountSessionLayer, createSession, watchAppends } from './host-session.js';
 
 // compactPressure is the one patched seam; every other host method must keep its identity.
 const original = Basic.prototype.compactPressure;
@@ -18,11 +18,14 @@ const untouched = Object.fromEntries(['compactIfNeeded', 'compactRegion', 'regio
 const inputs = { BasicCompactionEngine: Basic, toolPairingBalancedBefore, toolPairingBalancedAfter, expectedHashes: VERIFIED_BASIC_METHOD_HASHES };
 const config = { ...GLOBAL_DEFAULTS, retainTokens: 0 };
 const events = (s, type) => s.snapshotEvents().filter(e => e.type === type);
-function fixture({ Engine = Basic, isPolicy = false, auto = true, words = 120000, ctx = new Context() } = {}) {
+async function fixture({ Engine = Basic, isPolicy = false, auto = true, words = 120000, ctx = new Context() } = {}) {
   const state = { requests: [], output: '## Current work\nSynthetic native checkpoint.', projections: [], logs: [], hooks: [], flushes: 0, models: {} };
   ctx.provide('logger', { info: s => state.logs.push(s), warn: s => state.logs.push(s) });
-  ctx.provide('sessionProjections', { register(d) { state.projections.push(d); return () => {}; } });
   ctx.provide('sessions', { async flush() { state.flushes++; } });
+  await mountSessionLayer(ctx);
+  // Observe projection registrations without replacing the real registry.
+  const register = ctx.sessionProjections.register.bind(ctx.sessionProjections);
+  ctx.sessionProjections.register = d => { state.projections.push(d.key); return register(d); };
   ctx.provide('llm', {
     async resolveModelInfo(provider, model) {
       if (state.resolveWait) await state.resolveWait;
@@ -45,7 +48,7 @@ function fixture({ Engine = Basic, isPolicy = false, auto = true, words = 120000
   const on = ctx.on.bind(ctx);
   ctx.on = function(name, ...args) { state.hooks.push(name); return on(name, ...args); };
   const engine = new Engine(ctx, isPolicy ? { basic: { auto, retainTokens: 0 }, retainTokens: 0 } : { auto, retainTokens: 0 });
-  const session = new Session('synthetic-runtime-adapter');
+  const session = createSession(ctx, 'synthetic-runtime-adapter');
   session.append('turn/start', { turn: 1 });
   session.append('system/message', { message: { role: 'system', content: [{ type: 'text', text: 'Synthetic.' }] } }, { surfaceOp: 'append' });
   session.append('user/message', { role: 'user', content: [{ type: 'text', text: 'history '.repeat(words) }] }, { surfaceOp: 'append' });
@@ -55,22 +58,30 @@ function fixture({ Engine = Basic, isPolicy = false, auto = true, words = 120000
   return { ctx, state, engine, service: ctx.compaction, meter, session, agent, signal: new AbortController().signal };
 }
 function enable(f, policy = config) { return install({ ...inputs, ctx: f.ctx, policy }); }
-// The host's own model-switch hook (prepended `agent/request` listener): it prices the
-// PROPOSED header for the target route and refuses the switch when compaction fails.
-const switchTo = (f, model, signal = f.signal) => f.ctx.waterfall('agent/request', { agent: f.agent, signal },
-  () => ({ provider: 'synthetic', model, reasoningEffort: 'max' }));
+// The host's own model-switch hook (DSH 0.3.0-rc.1: the `agent/pre-step` listener, for the
+// step's selected route): it prices the header of the NEWLY SELECTED route and refuses the
+// switch when compaction fails. It resolves to the selection when the step may proceed.
+const switchTo = (f, model, signal = f.signal) => {
+  const selection = { provider: 'synthetic', model, reasoningEffort: 'max' };
+  return f.ctx.waterfall('agent/pre-step', { agent: f.agent, signal, modelSelection: selection }, () => selection);
+};
 const smallWindow = { context: { contextWindow: 100000 }, defaultMaxTokens: 4096 };
+// DSH 0.3.0-rc.1 assistant messages carry the route that produced them (Basic's answered-route projection reads it).
+const answeredBy = { kind: 'model', provider: 'synthetic', model: 'model' };
+// The ordinary between-step check: the step keeps the committed route, so Basic runs its pressure dispatch.
+const preStep = (f, signal = f.signal) => f.ctx.waterfall('agent/pre-step', { agent: f.agent, signal,
+  modelSelection: { provider: 'synthetic', model: 'model', reasoningEffort: 'max' } }, () => 'next');
 const switchRefused = (pattern) => (error) => error.name === 'LlmError' && error.code === 'MODEL_SWITCH_COMPACTION_FAILED' && pattern.test(error.message);
 function deferred() { let resolve; const promise = new Promise(r => resolve = r); return { promise, resolve }; }
 
 // node:test top-level tests run sequentially by default; global prototype mutation
 // is contained to this single subprocess and always restored in finally blocks.
 test('existing Basic listener receives native policy; no service/listener/projection duplication', async () => {
-  const f = fixture(); const hooks = [...f.state.hooks], projections = [...f.state.projections];
+  const f = await fixture(); const hooks = [...f.state.hooks], projections = [...f.state.projections];
   const before = structuredClone(f.session.requestHeader());
   const installed = enable(f);
   try {
-    await f.ctx.waterfall('agent/pre-step', { agent: f.agent, signal: f.signal }, () => 'next');
+    assert.equal(await preStep(f), 'next');
     assert.equal(f.state.requests.length, 1);
     assert.equal(events(f.session, 'compaction/start').length, 1);
     assert.equal(events(f.session, 'compaction/summary').length, 1);
@@ -93,7 +104,7 @@ test('existing Basic listener receives native policy; no service/listener/projec
 });
 
 test('only the pressure seam is patched; overflow, manual and summary methods keep host identity', async () => {
-  const f = fixture(); const installed = enable(f);
+  const f = await fixture(); const installed = enable(f);
   try {
     assert.notEqual(Basic.prototype.compactPressure, original);
     for (const [name, method] of Object.entries(untouched)) assert.equal(Basic.prototype[name], method, name);
@@ -105,8 +116,8 @@ test('future Basic, Cordis realm proxy, and independent runtime isolation', asyn
   const root = new Context();
   const installed = install({ ...inputs, ctx: root, policy: config });
   try {
-    const f = fixture({ ctx: root, words: 50000 });
-    const other = fixture({ words: 50000 });
+    const f = await fixture({ ctx: root, words: 50000 });
+    const other = await fixture({ words: 50000 });
     assert(f.meter.measure(f.session).totalTokens > 65536);
     assert(f.meter.measure(f.session).totalTokens < 235929);
     assert.equal(await f.service.compactIfNeeded(f.agent, 'pressure', f.signal), null);
@@ -117,7 +128,7 @@ test('future Basic, Cordis realm proxy, and independent runtime isolation', asyn
 });
 
 test('separate roots can own different policies; disabling one leaves the other enabled', async () => {
-  const a = fixture({ words: 50000 }), b = fixture({ words: 50000 });
+  const a = await fixture({ words: 50000 }), b = await fixture({ words: 50000 });
   const ia = enable(a), ib = enable(b, { ...config, thresholdRatio: .3 });
   try {
     assert.equal(await a.engine.compactIfNeeded(a.agent, 'pressure', a.signal), null);
@@ -130,13 +141,13 @@ test('separate roots can own different policies; disabling one leaves the other 
 
 test('custom subclass and current Policy subclass super bypass adapter without recursion', async () => {
   class Custom extends Basic { async compactIfNeeded(...args) { this.calls = (this.calls ?? 0) + 1; return super.compactIfNeeded(...args); } }
-  const a = fixture({ Engine: Custom, words: 50000 }); const ia = enable(a);
+  const a = await fixture({ Engine: Custom, words: 50000 }); const ia = enable(a);
   try { assert(await a.engine.compactIfNeeded(a.agent, 'pressure', a.signal)); assert.equal(a.engine.calls, 1); } finally { await ia.dispose(); }
   class SeamOverride extends Basic { async compactPressure(...args) { this.seen = true; return super.compactPressure(...args); } }
-  const c = fixture({ Engine: SeamOverride, words: 50000 }); const ic = enable(c);
+  const c = await fixture({ Engine: SeamOverride, words: 50000 }); const ic = enable(c);
   try { assert(await c.engine.compactIfNeeded(c.agent, 'pressure', c.signal)); assert.equal(c.engine.seen, true); } finally { await ic.dispose(); }
   const Policy = createPolicyEngine(inputs);
-  const b = fixture({ Engine: Policy, isPolicy: true, words: 50000 }); const ib = enable(b);
+  const b = await fixture({ Engine: Policy, isPolicy: true, words: 50000 }); const ib = enable(b);
   try {
     assert.equal(await b.engine.compactIfNeeded(b.agent, 'pressure', b.signal), null);
     assert.equal(b.engine.status(b.session).thresholdTokens, 222822);
@@ -146,9 +157,9 @@ test('custom subclass and current Policy subclass super bypass adapter without r
 });
 
 test('facade mode=stock and overflow use captured super; original overflow listener authorizes retry', async () => {
-  const f = fixture({ words: 50000 }); const installed = enable(f, { ...config, mode: 'stock' });
+  const f = await fixture({ words: 50000 }); const installed = enable(f, { ...config, mode: 'stock' });
   try { assert(await f.engine.compactIfNeeded(f.agent, 'pressure', f.signal)); } finally { await installed.dispose(); }
-  const g = fixture({ words: 50000 }); const ig = enable(g);
+  const g = await fixture({ words: 50000 }); const ig = enable(g);
   try {
     assert.equal(await g.engine.compactIfNeeded(g.agent, 'pressure', g.signal), null);
     assert.deepEqual(await g.ctx.waterfall('agent/request-error', { agent: g.agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal: g.signal }, () => ({ kind: 'original-error' })), { kind: 'retry' });
@@ -157,10 +168,10 @@ test('facade mode=stock and overflow use captured super; original overflow liste
 });
 
 test('stock auto:false and manual method remain untouched', async () => {
-  const f = fixture({ auto: false }); const installed = enable(f);
+  const f = await fixture({ auto: false }); const installed = enable(f);
   try {
     assert(!f.state.hooks.includes('agent/pre-step'));
-    await f.ctx.waterfall('agent/pre-step', { agent: f.agent, signal: f.signal }, () => 'next');
+    assert.equal(await preStep(f), 'next');
     assert.equal(f.state.requests.length, 0);
     f.session.append('turn/end', { turn: 1 });
     assert(await f.service.compactNow(f.agent, f.signal, 'proof-command'));
@@ -170,7 +181,7 @@ test('stock auto:false and manual method remain untouched', async () => {
 });
 
 test('duplicate installation, pin mismatch, unknown wrapper fail closed', async () => {
-  const f = fixture();
+  const f = await fixture();
   // Every fingerprint is a hard gate: the seam, the dispatcher and the listener wiring alike.
   for (const name of Object.keys(VERIFIED_BASIC_METHOD_HASHES)) {
     assert.throws(() => install({ ...inputs, ctx: f.ctx, policy: config, expectedHashes: { ...VERIFIED_BASIC_METHOD_HASHES, [name]: 'wrong' } }), new RegExp(`${name} differs from`), name);
@@ -183,7 +194,7 @@ test('duplicate installation, pin mismatch, unknown wrapper fail closed', async 
 });
 
 test('out-of-order rollback does not clobber a foreign wrapper; inactive tombstone then CAS restore', async () => {
-  const f = fixture({ words: 50000 }); const installed = enable(f);
+  const f = await fixture({ words: 50000 }); const installed = enable(f);
   const wrapped = Basic.prototype.compactPressure;
   let foreignCalls = 0;
   function foreign(...args) { foreignCalls++; return wrapped.apply(this, args); }
@@ -201,7 +212,7 @@ test('out-of-order rollback does not clobber a foreign wrapper; inactive tombsto
 });
 
 test('unload drains admitted summary without abort and serializes same-session pressure calls', async () => {
-  const f = fixture(); const gate = deferred(), started = deferred();
+  const f = await fixture(); const gate = deferred(), started = deferred();
   f.state.streamWait = gate.promise; f.state.started = started.resolve;
   const installed = enable(f);
   const pending = f.engine.compactIfNeeded(f.agent, 'pressure', f.signal);
@@ -229,7 +240,7 @@ test('unload drains admitted summary without abort and serializes same-session p
 });
 
 test('policy retry guard survives calls and never touches confirmed overflow (native path)', async () => {
-  const f = fixture(); f.state.output = 'x'.repeat(1000000); const installed = enable(f);
+  const f = await fixture(); f.state.output = 'x'.repeat(1000000); const installed = enable(f);
   try {
     await assert.rejects(f.engine.compactIfNeeded(f.agent, 'pressure', f.signal), /not smaller/);
     for (let i = 0; i < 4; ++i) assert.equal(await f.service.compactIfNeeded(f.agent, 'pressure', f.signal), null);
@@ -242,10 +253,9 @@ test('policy retry guard survives calls and never touches confirmed overflow (na
 
 test('native final-measurement signal guard: 12 post-stream cancellation boundaries', async () => {
   for (let ticks = 1; ticks <= 12; ticks++) {
-    const f = fixture(); const c = new AbortController(); const installed = enable(f);
+    const f = await fixture(); const c = new AbortController(); const installed = enable(f);
     let committedAfterAbort = false;
-    const append = f.session.append.bind(f.session);
-    f.session.append = (type, data, options) => { if (type === 'compaction/summary' && c.signal.aborted) committedAfterAbort = true; return append(type, data, options); };
+    watchAppends(f.session, 'compaction/summary', () => { if (c.signal.aborted) committedAfterAbort = true; });
     f.state.afterStream = () => { let n = ticks; const tick = () => --n === 0 ? c.abort() : queueMicrotask(tick); queueMicrotask(tick); };
     try {
       try { await f.engine.compactIfNeeded(f.agent, 'pressure', c.signal); } catch (e) { assert.equal(e.name, 'AbortError'); }
@@ -256,7 +266,7 @@ test('native final-measurement signal guard: 12 post-stream cancellation boundar
 });
 
 test('pre-aborted pressure and model-switch checks never open a native transaction', async () => {
-  const f = fixture(); const installed = enable(f); const c = new AbortController(); c.abort();
+  const f = await fixture(); const installed = enable(f); const c = new AbortController(); c.abort();
   try {
     await assert.rejects(f.engine.compactIfNeeded(f.agent, 'pressure', c.signal), { name: 'AbortError' });
     await assert.rejects(f.engine.compactPressure(f.agent, f.session.requestHeader(), c.signal, true), { name: 'AbortError' });
@@ -267,7 +277,7 @@ test('pre-aborted pressure and model-switch checks never open a native transacti
 
 test('90% boundary is policy-only: 234K stays, 236K summarizes with same 128K output config', async () => {
   for (const [words, shouldSummarize] of [[117000, false], [118000, true]]) {
-    const f = fixture({ words }); const installed = enable(f);
+    const f = await fixture({ words }); const installed = enable(f);
     try {
       const measured = f.meter.measure(f.session).totalTokens;
       assert.equal(measured >= 235929, shouldSummarize);
@@ -280,13 +290,13 @@ test('90% boundary is policy-only: 234K stays, 236K summarizes with same 128K ou
 
 test('isolated preset-like realms under same runtime root are both covered without rebinding', async () => {
   const root = new Context();
-  const realm = () => ['compaction', 'tokenMeter', 'sessionProjections', 'sessions', 'llm', 'logger'].reduce((ctx, name) => ctx.isolate(name), root);
-  const a = fixture({ ctx: realm(), words: 50000 });
+  const realm = () => ['compaction', 'tokenMeter', 'sessionProjections', 'sessionData', 'sessions', 'llm', 'logger'].reduce((ctx, name) => ctx.isolate(name), root);
+  const a = await fixture({ ctx: realm(), words: 50000 });
   const installed = install({ ...inputs, ctx: root, policy: config });
   try {
-    const b = fixture({ ctx: realm(), words: 50000 });
+    const b = await fixture({ ctx: realm(), words: 50000 });
     assert.notEqual(a.engine, b.engine);
-    assert.equal(a.ctx.root, b.ctx.root);
+    assert.equal(a.ctx[Context.root], b.ctx[Context.root]);
     assert.equal(await a.service.compactIfNeeded(a.agent, 'pressure', a.signal), null);
     assert.equal(await b.service.compactIfNeeded(b.agent, 'pressure', b.signal), null);
     assert.equal(a.state.requests.length + b.state.requests.length, 0);
@@ -294,7 +304,7 @@ test('isolated preset-like realms under same runtime root are both covered witho
 });
 
 test('own foreign transaction hook is respected, not silently adapted', async () => {
-  const f = fixture({ words: 50000 }); let calls = 0;
+  const f = await fixture({ words: 50000 }); let calls = 0;
   f.engine.compactRegion = async () => { calls++; return 'custom-region'; };
   const installed = enable(f);
   try {
@@ -304,11 +314,11 @@ test('own foreign transaction hook is respected, not silently adapted', async ()
 });
 
 test('global default emits native summary without pruning tool middles even with real pruner installed', async () => {
-  const f = fixture(); new ToolResultPruner(f.ctx);
+  const f = await fixture(); new ToolResultPruner(f.ctx);
   const s = f.session;
   s.append('step/start', { turn: 1, step: 1 });
   const block = { type: 'tool-call', id: 'retained-read', name: 'read', arguments: '{}' };
-  s.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [block] },
+  s.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', source: answeredBy, content: [block] },
     stream: [{ type: 'chunk', time: 0, chunk: { type: 'block-end', index: 0, block } },
       { type: 'chunk', time: 1, chunk: { type: 'finish', reason: { kind: 'tool-calls' } } }] }, { surfaceOp: 'append' });
   const text = 'retain this latest tool output '.repeat(2000);
@@ -326,8 +336,8 @@ test('global default emits native summary without pruning tool middles even with
   } finally { await installed.dispose(); }
 });
 
-test('invalid global config and non-pressure foreign method patches leave host untouched', () => {
-  const f = fixture();
+test('invalid global config and non-pressure foreign method patches leave host untouched', async () => {
+  const f = await fixture();
   for (const policy of [{ pruneToolResults: 'false' }, { basic: { maxTokens: 1 } }, { thresholdRatio: 2 }]) {
     assert.throws(() => enable(f, policy));
     assert.equal(Basic.prototype.compactPressure, original);
@@ -340,7 +350,7 @@ test('invalid global config and non-pressure foreign method patches leave host u
 });
 
 test('a later foreign summary method is respected and status exposes fallback instead of stale policy', async () => {
-  const f = fixture({ words: 50000 }); const installed = enable(f);
+  const f = await fixture({ words: 50000 }); const installed = enable(f);
   const summarize = Basic.prototype.summarize; let foreignCalls = 0;
   try {
     await f.service.compactIfNeeded(f.agent, 'pressure', f.signal);
@@ -353,7 +363,7 @@ test('a later foreign summary method is respected and status exposes fallback in
 });
 
 test('actual Cordis plugin activation and disposal preserve service identity and clean command', async () => {
-  const f = fixture({ words: 50000 }); const commands = [];
+  const f = await fixture({ words: 50000 }); const commands = [];
   f.ctx.provide('commands', { register(command) { commands.push(command); return () => commands.splice(commands.indexOf(command), 1); } });
   f.ctx.provide('agentPresets', { serviceFor(agent, name) { assert.equal(name, 'compaction'); return f.service; } });
   const fiber = f.ctx.plugin(GlobalPlugin, {});
@@ -383,7 +393,7 @@ test('actual Cordis plugin stays loaded but inert when any verified Basic method
   // dispatcher, the summary hook or the listener wiring - must degrade to stock
   // compaction with a diagnosable status, not fail plugin startup.
   for (const drifted of Object.keys(VERIFIED_BASIC_METHOD_HASHES)) {
-    const f = fixture({ words: 50000 }); const commands = [];
+    const f = await fixture({ words: 50000 }); const commands = [];
     f.ctx.provide('commands', { register(command) { commands.push(command); return () => commands.splice(commands.indexOf(command), 1); } });
     f.ctx.provide('agentPresets', { serviceFor() { throw new Error('disabled status must not need an engine'); } });
     const real = Basic.prototype[drifted];
@@ -421,17 +431,17 @@ test('published package resolves global entry and rejects removed preset entrypo
   }
 });
 
-// ---- DSH 0.2.2-rc.1 model-switch compaction: the host prices the PROPOSED header for the
+// ---- DSH 0.2.2-rc.1+ model-switch compaction (0.3.0-rc.1: from `agent/pre-step`): the host prices the PROPOSED header for the
 // target route before a switch. The 90% policy must govern it too, or switching models
 // would compact at the stock (much lower) threshold the policy exists to avoid.
 
 test('model switch: the policy threshold of the TARGET route decides; stock would have compacted', async () => {
-  const control = fixture({ words: 50000 }); // no adapter: native check, threshold min(.8W, W-131072-65536) = 65536
+  const control = await fixture({ words: 50000 }); // no adapter: native check, threshold min(.8W, W-131072-65536) = 65536
   assert.equal((await switchTo(control, 'other')).model, 'other');
   assert.equal(control.state.requests.length, 1);
   assert.equal(events(control.session, 'compaction/summary').length, 1);
 
-  const f = fixture({ words: 50000 }); const installed = enable(f);
+  const f = await fixture({ words: 50000 }); const installed = enable(f);
   try {
     assert(f.meter.measure(f.session).totalTokens > 65536); // inside native pressure...
     assert.equal((await switchTo(f, 'other')).model, 'other');
@@ -445,7 +455,7 @@ test('model switch: the policy threshold of the TARGET route decides; stock woul
 });
 
 test('model switch to a smaller window compacts once it passes 90% of that window, then proceeds', async () => {
-  const f = fixture({ words: 50000 }); f.state.models['synthetic/small'] = smallWindow;
+  const f = await fixture({ words: 50000 }); f.state.models['synthetic/small'] = smallWindow;
   const installed = enable(f);
   try {
     const before = f.meter.measure(f.session).totalTokens;
@@ -465,7 +475,7 @@ test('model switch to a smaller window compacts once it passes 90% of that windo
 });
 
 test('model switch is refused with the host error when compaction fails, and later checks still run', async () => {
-  const f = fixture({ words: 50000 }); f.state.models['synthetic/small'] = smallWindow;
+  const f = await fixture({ words: 50000 }); f.state.models['synthetic/small'] = smallWindow;
   f.state.output = 'x'.repeat(1000000); // larger than the history: the native shrink check fails
   const installed = enable(f);
   try {
@@ -482,7 +492,7 @@ test('model switch is refused with the host error when compaction fails, and lat
   } finally { await installed.dispose(); }
   // The background check still runs after a refused switch. (A switch prices a different envelope than the committed one, so the
   // guard's context key would already keep them apart; the unit test 'neither poisons nor inherits' pins the stronger no-write property.)
-  const g = fixture({ words: 50000 }); g.state.models['synthetic/small'] = smallWindow;
+  const g = await fixture({ words: 50000 }); g.state.models['synthetic/small'] = smallWindow;
   g.state.output = 'x'.repeat(1000000);
   const ig = enable(g, { ...config, thresholdRatio: .3 }); // ~100K tokens is above 30% of the 262K route
   try {
@@ -495,7 +505,7 @@ test('model switch is refused with the host error when compaction fails, and lat
 });
 
 test('model switch bypasses a background-check cooldown instead of inheriting it', async () => {
-  const f = fixture(); f.state.models['synthetic/small'] = smallWindow; // ~240K tokens: over 90% of both windows
+  const f = await fixture(); f.state.models['synthetic/small'] = smallWindow; // ~240K tokens: over 90% of both windows
   f.state.output = 'x'.repeat(1000000);
   const installed = enable(f);
   try {
@@ -509,7 +519,7 @@ test('model switch bypasses a background-check cooldown instead of inheriting it
 });
 
 test('model switch dry-run observes without mutating history or refusing the switch', async () => {
-  const f = fixture({ words: 50000 }); f.state.models['synthetic/small'] = smallWindow;
+  const f = await fixture({ words: 50000 }); f.state.models['synthetic/small'] = smallWindow;
   const installed = enable(f, { ...config, dryRun: true });
   try {
     const count = f.session.seq;
@@ -523,7 +533,7 @@ test('model switch dry-run observes without mutating history or refusing the swi
 });
 
 test('a stock-mode route keeps the native switch check', async () => {
-  const f = fixture({ words: 50000 });
+  const f = await fixture({ words: 50000 });
   const installed = enable(f, { ...config, modelPolicies: [{ provider: 'synthetic', model: 'native', mode: 'stock' }] });
   try {
     assert.equal((await switchTo(f, 'native')).model, 'native');
@@ -535,7 +545,7 @@ test('a stock-mode route keeps the native switch check', async () => {
 });
 
 test('a route with unknown capacity keeps the native refusal instead of an invented window', async () => {
-  const f = fixture({ words: 50000 }); f.state.models['synthetic/unknown'] = {};
+  const f = await fixture({ words: 50000 }); f.state.models['synthetic/unknown'] = {};
   const installed = enable(f);
   try {
     await assert.rejects(switchTo(f, 'unknown'), switchRefused(/no context capacity for synthetic\/unknown/));
@@ -545,7 +555,7 @@ test('a route with unknown capacity keeps the native refusal instead of an inven
 });
 
 test('switching to the same route never compacts, and a disposed adapter leaves the native switch check intact', async () => {
-  const f = fixture({ words: 50000 }); const installed = enable(f);
+  const f = await fixture({ words: 50000 }); const installed = enable(f);
   try {
     assert.equal((await switchTo(f, 'model')).model, 'model'); // same provider/model: host skips the check
     assert.equal(f.state.requests.length, 0);
@@ -559,10 +569,10 @@ test('model switch prices the PROPOSED envelope: a usage-anchored session is re-
   // it only when the priced envelope equals that one; a switch prices a different route, so it must fall back
   // to the estimate (~80K here) and stay under the 100K route's 90,000 threshold. Pricing the committed header
   // instead would read 95,005 and compact needlessly.
-  const f = fixture({ words: 40000 }); f.state.models['synthetic/small'] = smallWindow;
+  const f = await fixture({ words: 40000 }); f.state.models['synthetic/small'] = smallWindow;
   const block = { type: 'text', text: 'ok' };
   f.session.append('step/start', { turn: 1, step: 1 });
-  f.session.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', content: [block] }, usage: { inputTokens: 95000, outputTokens: 5 },
+  f.session.append('assistant/message', { turn: 1, step: 1, message: { role: 'assistant', source: answeredBy, content: [block] }, usage: { inputTokens: 95000, outputTokens: 5 },
     stream: [{ type: 'chunk', time: 0, chunk: { type: 'block-end', index: 0, block } }, { type: 'chunk', time: 1, chunk: { type: 'finish', reason: { kind: 'stop' } } }] }, { surfaceOp: 'append' });
   f.session.append('step/end', { turn: 1, step: 1 });
   assert.equal(f.meter.measure(f.session).totalTokens, 95005); // the committed envelope reuses provider usage
@@ -581,13 +591,13 @@ test('model switch prices the PROPOSED envelope: a usage-anchored session is re-
 });
 
 test('a queued model switch re-evaluates after the running background check instead of being dropped or trusting it', async () => {
-  const setup = () => {
-    const f = fixture({ words: 50000 });
+  const setup = async () => {
+    const f = await await fixture({ words: 50000 });
     f.state.models['synthetic/model'] = smallWindow; f.state.models['synthetic/small2'] = smallWindow;
     return f;
   };
   // A: the background check succeeds first; the switch then evaluates a compacted history and has nothing to do.
-  const a = setup(); const gate = deferred(), started = deferred(); a.state.streamWait = gate.promise; a.state.started = started.resolve;
+  const a = await setup(); const gate = deferred(), started = deferred(); a.state.streamWait = gate.promise; a.state.started = started.resolve;
   const ia = enable(a);
   try {
     const background = a.engine.compactIfNeeded(a.agent, 'pressure', a.signal);
@@ -602,7 +612,7 @@ test('a queued model switch re-evaluates after the running background check inst
     assert.equal(ia.status(a.service, a.session).via, 'model-switch');
   } finally { await ia.dispose(); }
   // B: the background check FAILS; the switch must run (and own) its compaction rather than inherit the failure.
-  const b = setup(); const gate2 = deferred(), started2 = deferred(); b.state.streamWait = gate2.promise; b.state.started = started2.resolve;
+  const b = await setup(); const gate2 = deferred(), started2 = deferred(); b.state.streamWait = gate2.promise; b.state.started = started2.resolve;
   b.state.outputFor = (n) => n === 1 ? 'x'.repeat(1000000) : 'Recovered checkpoint';
   const ib = enable(b);
   try {
@@ -621,7 +631,7 @@ test('a queued model switch re-evaluates after the running background check inst
 
 test('wiring drift after activation, and own-property overrides of the verified wiring, fall back to native', async () => {
   for (const name of ['compactIfNeeded', '_registerAutomaticCompaction']) {
-    const f = fixture({ words: 50000 }); const installed = enable(f);
+    const f = await fixture({ words: 50000 }); const installed = enable(f);
     const real = Basic.prototype[name];
     try {
       assert.equal(await f.service.compactIfNeeded(f.agent, 'pressure', f.signal), null, name); // policy active: ~100K is far below 90%
@@ -635,7 +645,7 @@ test('wiring drift after activation, and own-property overrides of the verified 
     assert.equal(Basic.prototype[name], real, name);
   }
   for (const name of ['compactIfNeeded', '_registerAutomaticCompaction']) {
-    const f = fixture({ words: 50000 }); const installed = enable(f);
+    const f = await fixture({ words: 50000 }); const installed = enable(f);
     try {
       f.engine[name] = function ownOverride(...args) { return Object.getPrototypeOf(f.engine)[name].apply(this, args); };
       assert.equal(installed.status(f.service, f.session).reason, 'not-an-unmodified-official-basic-engine', name);
@@ -645,7 +655,7 @@ test('wiring drift after activation, and own-property overrides of the verified 
 });
 
 test('dry-run observes every model-switch fallback without compacting or refusing, and overflow stays native', async () => {
-  const unknown = fixture({ words: 50000 }); unknown.state.models['synthetic/unknown'] = {};
+  const unknown = await fixture({ words: 50000 }); unknown.state.models['synthetic/unknown'] = {};
   const iu = enable(unknown, { ...config, dryRun: true });
   try {
     const count = unknown.session.seq;
@@ -653,7 +663,7 @@ test('dry-run observes every model-switch fallback without compacting or refusin
     assert.equal(unknown.session.seq, count); assert.equal(unknown.state.requests.length, 0);
     assert.equal(iu.status(unknown.service, unknown.session).reason, 'invalid-pressure-budget');
   } finally { await iu.dispose(); }
-  const busy = fixture({ words: 50000 }); busy.state.models['synthetic/small'] = smallWindow;
+  const busy = await fixture({ words: 50000 }); busy.state.models['synthetic/small'] = smallWindow;
   busy.session.append('compaction/start', { compactionId: 'stale', turn: 1, shadowedSeqs: [], range: { start: 0, end: 0 } });
   const ib = enable(busy, { ...config, dryRun: true });
   try {
@@ -663,7 +673,7 @@ test('dry-run observes every model-switch fallback without compacting or refusin
     assert.equal(ib.status(busy.service, busy.session).reason, 'compaction-busy');
   } finally { await ib.dispose(); }
   // Confirmed overflow recovery is host code and ignores the policy's dry-run entirely.
-  const overflow = fixture({ words: 50000 }); const io = enable(overflow, { ...config, dryRun: true });
+  const overflow = await fixture({ words: 50000 }); const io = enable(overflow, { ...config, dryRun: true });
   try {
     assert.deepEqual(await overflow.ctx.waterfall('agent/request-error', { agent: overflow.agent, failure: { code: 'CONTEXT_WINDOW_EXCEEDED' }, signal: overflow.signal }, () => ({ kind: 'original-error' })), { kind: 'retry' });
     assert.equal(overflow.state.requests.length, 1);

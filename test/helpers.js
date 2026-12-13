@@ -56,8 +56,8 @@ export function fixture(config = {}, dependencies = {}) {
   };
   class FakeBasic {
     constructor(context, source) { this.ctx = context; this.config = { maxTokens: 65536, auto: true, ...source }; }
-    // Mirrors DSH 0.2.2-rc.1: the pressure trigger is dispatched to compactPressure(); the
-    // model-switch hook calls compactPressure() directly; overflow recovery is separate.
+    // Mirrors DSH 0.2.2-rc.1+ (unchanged in 0.3.0-rc.1): the pressure trigger is dispatched to
+    // compactPressure(); the model-switch hook calls compactPressure() directly; overflow recovery is separate.
     async compactIfNeeded(agent, trigger, signal) {
       switch (trigger) {
         case 'pressure': return this.compactPressure(agent, agent.session.requestHeader(), signal, false);

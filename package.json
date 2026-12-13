@@ -1,6 +1,6 @@
 {
   "name": "dsh-compaction-policy",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Global 90% native compaction for DeepSeek Harness: summary-first pressure and reversible integration without extra presets.",
   "type": "module",
   "license": "MIT",
@@ -19,14 +19,14 @@
     "./package.json": "./package.json"
   },
   "files": ["src", "scripts", "test", "cordis.patch.yml", "README.md", "README.zh-CN.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md", "NOTICE.md", "LICENSE"],
-  "engines": { "node": "^22.19.0 || >=24.0.0", "dsh": "^0.2.2-rc.1" },
+  "engines": { "node": "^22.19.0 || >=24.0.0", "dsh": "^0.3.0-rc.1" },
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
   "peerDependencies": {
-    "@deepseek-ai/dsh-compaction-basic": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-compaction": "^0.2.2-rc.1",
-    "@deepseek-ai/dsh-agent-preset-registry": "^0.2.2-rc.1",
-    "@deepseek-ai/cordis": "~4.0.4 || ~4.1.0",
-    "@deepseek-ai/schemastery": "~3.18.4 || ~3.19.0"
+    "@deepseek-ai/dsh-compaction-basic": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-compaction": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-agent-preset-registry": "^0.3.0-rc.1",
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/schemastery": "~3.20.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-compaction-basic": { "optional": true },

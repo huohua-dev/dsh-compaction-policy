@@ -10,10 +10,11 @@ const shrinkFailure = (error) => error instanceof Error
  * contract tests possible without vendoring any DSH implementation.
  *
  * The strategy seam is Basic's `compactPressure(agent, header, signal,
- * requireBelowThreshold)` (DSH 0.2.2-rc.1+). Both automatic entries converge on
- * it: the between-step pressure check reaches it through `compactIfNeeded`
- * with `requireBelowThreshold === false`, and the model-switch check calls it
- * directly with the proposed header and `true`. Confirmed overflow recovery
+ * requireBelowThreshold)`. Both automatic entries converge on it: the
+ * between-step pressure check reaches it through `compactIfNeeded` with
+ * `requireBelowThreshold === false`, and the model-switch check (DSH 0.3.0-rc.1:
+ * the `agent/pre-step` listener, for the step's newly selected route) calls it
+ * directly with that route's header and `true`. Confirmed overflow recovery
  * (`compactIfNeeded('context-overflow')`) and manual /compact never pass
  * through it, so this class deliberately does not override `compactIfNeeded`:
  * those paths run exactly as the host ships them and bypass every proactive
@@ -78,7 +79,8 @@ export function createPolicyEngine({ BasicCompactionEngine, toolPairingBalancedB
     /**
      * Policy replacement for Basic's pressure check. `header` is the request
      * envelope being priced: the session's latest header for the between-step
-     * check, the proposed one for a model switch (`requireBelowThreshold`).
+     * check, the newly selected route's one for a model switch
+     * (`requireBelowThreshold`).
      */
     async compactPressure(agent, header, signal, requireBelowThreshold) {
       signal?.throwIfAborted();

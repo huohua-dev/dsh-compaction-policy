@@ -135,7 +135,7 @@ test('only-system/only-checkpoint histories do not call summarizer', async () =>
   await run(f); assert.equal(f.state.calls, 0);
 });
 
-// ---- model-switch check (DSH 0.2.2-rc.1 compactPressure(..., requireBelowThreshold = true)) ----
+// ---- model-switch check (DSH 0.2.2-rc.1+ compactPressure(..., requireBelowThreshold = true)) ----
 
 test('switch: below the TARGET route threshold nothing runs, even where the native check would compact', async () => {
   const f = fixture(NINETY); // 252,000 tokens (251,000 history + 1,000 envelope); the native threshold is far lower than 90%

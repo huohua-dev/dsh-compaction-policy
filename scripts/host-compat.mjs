@@ -44,6 +44,8 @@ report(Boolean(Basic?.Config), 'BasicCompactionEngine.Config present (root backe
 report(typeof compactionModule?.toolPairingBalancedBefore === 'function', 'toolPairingBalancedBefore export');
 report(typeof compactionModule?.toolPairingBalancedAfter === 'function', 'toolPairingBalancedAfter export');
 report(typeof cordisModule?.Service === 'function', 'Cordis Service export');
+// Cordis 4.2 removed ctx.root; the adapter keys runtimes by ctx[Context.root].
+report(cordisModule?.Context?.root === Symbol.for('cordis.root'), 'Cordis Context.root is Symbol.for(\'cordis.root\')');
 
 if (typeof Basic === 'function') {
   const descriptor = Object.getOwnPropertyDescriptor(Basic.prototype, PATCHED_METHOD);
